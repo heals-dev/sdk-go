@@ -324,7 +324,10 @@ func acknowledges(version string) bool {
 func (l *Link) keep(b *healsv1.SignalBatch) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.acks {
+	// A batch that only reports dropped signals is sent once, without an id,
+	// and not kept: keeping it would push out the next oldest batch, whose
+	// drop would make another such batch, and so on without end.
+	if !l.acks || len(b.GetSignals()) == 0 {
 		return false
 	}
 	b.BatchId = l.nextBatch

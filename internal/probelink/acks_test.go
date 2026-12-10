@@ -167,9 +167,30 @@ func TestPendingIsBoundedAndTheOldestReportedDropped(t *testing.T) {
 		nextBatch(t, h)
 	}
 	waitPending(t, l, 2)
+	// The given-up batch is reported once, in a batch of its own with no id.
+	if b := nextBatch(t, h); b.GetBatchId() != 0 || b.GetDropped() != 1 || len(b.GetSignals()) != 0 {
+		t.Fatalf("drop report: id %d dropped %d signals %d, want 0, 1, 0", b.GetBatchId(), b.GetDropped(), len(b.GetSignals()))
+	}
 	l.Enqueue(sig("4"))
-	if b := nextBatch(t, h); b.GetBatchId() != 4 || b.GetDropped() != 1 {
-		t.Fatalf("batch %d dropped %d, want 4 and 1", b.GetBatchId(), b.GetDropped())
+	if b := nextBatch(t, h); b.GetBatchId() != 4 || b.GetDropped() != 0 {
+		t.Fatalf("batch %d dropped %d, want 4 and 0", b.GetBatchId(), b.GetDropped())
+	}
+	// And then it goes quiet: no churn of drop-report batches against a
+	// healer that never acknowledges.
+	extra := 0
+	for quiet := time.After(400 * time.Millisecond); ; {
+		select {
+		case b := <-h.got:
+			if len(b.GetSignals()) == 0 && b.GetBatchId() != 0 {
+				t.Fatalf("a drop-only batch was kept as pending (id %d)", b.GetBatchId())
+			}
+			extra++
+			if extra > 2 {
+				t.Fatalf("the link keeps sending batches (%d) to a silent healer", extra)
+			}
+		case <-quiet:
+			return
+		}
 	}
 }
 
