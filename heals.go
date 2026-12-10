@@ -36,7 +36,7 @@ import (
 
 	"github.com/heals-dev/app/protocol/admission"
 	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
-	"github.com/heals-dev/app/sdk/go/internal/link"
+	link "github.com/heals-dev/app/protocol/probelink"
 )
 
 // Version of this SDK, sent in Hello.

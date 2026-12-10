@@ -50,4 +50,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 
 Without `HealerKeys` the probe reports signals but runs nothing.
 
+A full example is `examples/polyglot-shop/checkout`: it reports payment
+failures and registers `open_circuit`; `tools/dev/sdk-demo.sh` shows the healer
+fixing it end to end.
+
 Status: first version, protocol 1.2. Not released yet.
