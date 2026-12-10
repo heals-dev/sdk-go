@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test -z "$(gofmt -l .)" || { gofmt -l .; echo "gofmt: files need formatting"; exit 1; }
+# Dependencies: go.mod and go.sum are tidy and every module matches its checksum.
+go mod tidy -diff
+go mod verify
 go vet ./...
 go test -race ./...
 bins="$(mktemp -d)"
