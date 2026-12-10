@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/heals-dev/app/protocol/fingerprint"
-	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	"github.com/heals-dev/sdk-go/internal/fingerprint"
+	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )

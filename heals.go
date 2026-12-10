@@ -34,9 +34,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/heals-dev/app/protocol/admission"
-	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
-	link "github.com/heals-dev/app/protocol/probelink"
+	"github.com/heals-dev/sdk-go/internal/admission"
+	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+	link "github.com/heals-dev/sdk-go/internal/probelink"
 )
 
 // Version of this SDK, sent in Hello.

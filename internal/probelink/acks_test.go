@@ -1,0 +1,186 @@
+package probelink
+
+import (
+	"context"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+	"google.golang.org/grpc"
+)
+
+// ackHealer speaks protocol 1.2: it announces its version in Welcome and, by
+// mode, acknowledges every batch ("ack"), none ("silent"), or asks once for a
+// retry ("retry").
+type ackHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	mode    atomic.Value
+	retried atomic.Bool
+	got     chan *healsv1.SignalBatch
+}
+
+func (h *ackHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		if msg.GetHello() != nil {
+			w := &healsv1.Welcome{SessionId: "s-a", MaxBatchSize: 1, HeartbeatSeconds: 1, ProtocolVersion: "1.2"}
+			if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}); err != nil {
+				return err
+			}
+			continue
+		}
+		b := msg.GetSignals()
+		if b == nil {
+			continue
+		}
+		h.got <- b
+		mode := h.mode.Load().(string)
+		if mode == "silent" {
+			continue
+		}
+		retry := mode == "retry" && h.retried.CompareAndSwap(false, true)
+		ack := &healsv1.BatchAck{BatchId: b.GetBatchId(), Accepted: uint32(len(b.GetSignals())), Retry: retry}
+		if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_BatchAck{BatchAck: ack}}); err != nil {
+			return err
+		}
+	}
+}
+
+func startAckHealer(t *testing.T, addr, mode string) (*ackHealer, string, func()) {
+	t.Helper()
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &ackHealer{got: make(chan *healsv1.SignalBatch, 100)}
+	h.mode.Store(mode)
+	srv := grpc.NewServer()
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	var once sync.Once
+	stop := func() { once.Do(srv.Stop) }
+	t.Cleanup(stop)
+	return h, lis.Addr().String(), stop
+}
+
+func nextBatch(t *testing.T, h *ackHealer) *healsv1.SignalBatch {
+	t.Helper()
+	select {
+	case b := <-h.got:
+		return b
+	case <-time.After(5 * time.Second):
+		t.Fatal("no batch")
+		return nil
+	}
+}
+
+func waitPending(t *testing.T, l *Link, n int) {
+	t.Helper()
+	for i := 0; i < 250; i++ {
+		if l.Stats().Pending == n {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("pending never became %d (is %d)", n, l.Stats().Pending)
+}
+
+func runLink(t *testing.T, cfg Config) *Link {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	l := New(cfg)
+	go l.Run(ctx)
+	return l
+}
+
+func TestBatchesCarryIdsAndAreAcknowledged(t *testing.T) {
+	h, addr, _ := startAckHealer(t, "", "ack")
+	l := runLink(t, testConfig(addr))
+	waitStatus(t, l, "ready")
+
+	l.Enqueue(sig("a"))
+	l.Enqueue(sig("b"))
+	if b := nextBatch(t, h); b.GetBatchId() != 1 {
+		t.Fatalf("first batch id %d", b.GetBatchId())
+	}
+	if b := nextBatch(t, h); b.GetBatchId() != 2 {
+		t.Fatalf("second batch id %d", b.GetBatchId())
+	}
+	waitPending(t, l, 0)
+}
+
+func TestUnacknowledgedBatchIsResentAfterReconnect(t *testing.T) {
+	h, addr, stop := startAckHealer(t, "", "silent")
+	l := runLink(t, testConfig(addr))
+	waitStatus(t, l, "ready")
+
+	l.Enqueue(sig("kept"))
+	first := nextBatch(t, h)
+	waitPending(t, l, 1)
+	if l.Stats().Buffered != 0 {
+		t.Fatal("the batch should have left the buffer")
+	}
+
+	stop()
+	waitStatus(t, l, "disconnected")
+	h2, _, _ := startAckHealer(t, addr, "ack")
+
+	again := nextBatch(t, h2)
+	if again.GetBatchId() != first.GetBatchId() || again.GetSignals()[0].GetId() != "kept" {
+		t.Fatalf("resent batch %d %v, want %d with the same signal", again.GetBatchId(), again.GetSignals(), first.GetBatchId())
+	}
+	waitPending(t, l, 0)
+}
+
+func TestRetryAckResendsAtNextHeartbeat(t *testing.T) {
+	h, addr, _ := startAckHealer(t, "", "retry")
+	l := runLink(t, testConfig(addr))
+	waitStatus(t, l, "ready")
+
+	l.Enqueue(sig("r"))
+	a, b := nextBatch(t, h), nextBatch(t, h)
+	if a.GetBatchId() != 1 || b.GetBatchId() != 1 {
+		t.Fatalf("want batch 1 twice, got %d and %d", a.GetBatchId(), b.GetBatchId())
+	}
+	waitPending(t, l, 0)
+}
+
+func TestPendingIsBoundedAndTheOldestReportedDropped(t *testing.T) {
+	h, addr, _ := startAckHealer(t, "", "silent")
+	cfg := testConfig(addr)
+	cfg.MaxPending = 2
+	l := runLink(t, cfg)
+	waitStatus(t, l, "ready")
+
+	for _, id := range []string{"1", "2", "3"} {
+		l.Enqueue(sig(id))
+		nextBatch(t, h)
+	}
+	waitPending(t, l, 2)
+	l.Enqueue(sig("4"))
+	if b := nextBatch(t, h); b.GetBatchId() != 4 || b.GetDropped() != 1 {
+		t.Fatalf("batch %d dropped %d, want 4 and 1", b.GetBatchId(), b.GetDropped())
+	}
+}
+
+func TestOldHealerGetsNoIdsAndNothingIsKept(t *testing.T) {
+	f, addr, _ := startHealer(t, "", false)
+	l := runLink(t, testConfig(addr))
+	waitStatus(t, l, "ready")
+
+	l.Enqueue(sig("x"))
+	b := next(t, f, isBatch).GetSignals()
+	if b.GetBatchId() != 0 || l.Stats().Pending != 0 {
+		t.Fatalf("batch id %d, pending %d; want 0 and 0", b.GetBatchId(), l.Stats().Pending)
+	}
+}

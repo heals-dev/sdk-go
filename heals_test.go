@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heals-dev/app/protocol/admission"
-	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	"github.com/heals-dev/sdk-go/internal/admission"
+	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"

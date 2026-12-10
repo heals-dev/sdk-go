@@ -5,7 +5,7 @@ report what goes wrong, and the healer can run those remedies for you:
 signed by the healer, checked here first.
 
 ```go
-import heals "github.com/heals-dev/app/sdk/go"
+import heals "github.com/heals-dev/sdk-go"
 
 tlsCfg, _ := heals.ClientTLS("probe.crt", "probe.key", "ca.crt")
 probe, err := heals.New(heals.Config{
@@ -50,8 +50,22 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 
 Without `HealerKeys` the probe reports signals but runs nothing.
 
-A full example is `examples/polyglot-shop/checkout`: it reports payment
-failures and registers `open_circuit`; `tools/dev/sdk-demo.sh` shows the healer
-fixing it end to end.
+A full example is `examples/checkout`: it reports payment failures and
+registers `open_circuit`; `tools/dev/sdk-demo.sh` in heals-dev/app shows the
+healer fixing it end to end.
 
 Status: first version, protocol 1.2. Not released yet.
+
+## In this repository
+
+| Path | What |
+|---|---|
+| `heals.go`, `remedy.go`, `signal.go`, `treat.go` | The public API: package `heals` |
+| `internal/` | The heals protocol for Go: generated code (`healsv1`), the admission checks, the fingerprint and the probe link |
+| `proto/` | A copy of the protocol definition; `gen.sh` regenerates `internal/healsv1` |
+| `internal/admission/testdata/vectors.json` | The shared conformance vectors every heals probe and SDK must pass |
+| `examples/checkout` | A small service that heals a failing payment gateway |
+
+The protocol is defined in heals-dev/app (`protocol/`); `tools/sync-sdks.sh`
+there copies the definition and the vectors into each SDK repository.
+`tools/ci.sh` runs the same checks as CI.

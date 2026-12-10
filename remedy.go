@@ -7,7 +7,7 @@ import (
 	"maps"
 	"slices"
 
-	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 )
 
 // Reversibility says whether a remedy can be undone.
