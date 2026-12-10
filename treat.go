@@ -1,0 +1,209 @@
+package heals
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/heals-dev/app/protocol/admission"
+	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+// executor admits and runs treatment steps, one at a time.
+type executor struct {
+	keys     map[string]admission.Key
+	remedies map[string]Remedy
+	patient  string
+	perMin   int
+	timeout  time.Duration
+	log      *slog.Logger
+	now      func() time.Time
+
+	mu     sync.Mutex
+	kill   bool
+	nonces map[string]time.Time
+	recent []time.Time
+	undo   map[string]undoEntry
+}
+
+type undoEntry struct {
+	remedy string
+	undo   any
+}
+
+func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]Remedy) *executor {
+	e := &executor{
+		keys: keys, remedies: remedies, patient: cfg.Patient, perMin: cfg.MaxTreatmentsPerMinute,
+		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now, kill: cfg.KillSwitch,
+		nonces: map[string]time.Time{}, undo: map[string]undoEntry{},
+	}
+	if e.perMin <= 0 {
+		e.perMin = 6
+	}
+	if e.timeout <= 0 {
+		e.timeout = 10 * time.Second
+	}
+	return e
+}
+
+func (e *executor) setKillSwitch(on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.kill = on
+}
+
+// handle admits and runs one step; it always returns a result.
+func (e *executor) handle(ctx context.Context, patient string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	e.prune(now)
+
+	var params map[string]any
+	step, reason := admission.Admit(env, admission.Context{
+		Keys:         e.keys,
+		Patient:      patient,
+		Now:          now,
+		SeenNonce:    func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
+		Registered:   func(name string) bool { _, ok := e.remedies[name]; return ok },
+		KillSwitch:   e.kill,
+		WithinLimits: func(*healsv1.TreatmentStep) bool { return len(e.recent) < e.perMin },
+		Validate: func(s *healsv1.TreatmentStep) error {
+			params = s.GetParams().AsMap()
+			return e.validate(s, params)
+		},
+	})
+	if reason != "" {
+		e.log.Warn("heals: treatment refused", "reason", reason)
+		return rejected(env, step, reason)
+	}
+	e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
+	e.recent = append(e.recent, now)
+	res := e.run(ctx, step, params)
+	e.log.Info("heals: treatment step", "treatment", step.GetTreatmentId(), "step", step.GetStepIndex(),
+		"action", step.GetAction(), "remedy", step.GetRemedy(), "outcome", res.GetOutcome())
+	return res
+}
+
+func (e *executor) validate(s *healsv1.TreatmentStep, params map[string]any) error {
+	r := e.remedies[s.GetRemedy()]
+	switch s.GetAction() {
+	case healsv1.Action_ACTION_APPLY:
+		if r.Validate != nil {
+			return r.Validate(params)
+		}
+		return nil
+	case healsv1.Action_ACTION_ROLLBACK:
+		u, ok := e.undo[s.GetUndoRef()]
+		if !ok || u.remedy != s.GetRemedy() {
+			return errors.New("unknown undo_ref")
+		}
+		return nil
+	}
+	return errors.New("unknown action")
+}
+
+func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map[string]any) *healsv1.TreatmentResult {
+	r := e.remedies[s.GetRemedy()]
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+	res := &healsv1.TreatmentResult{TreatmentId: s.GetTreatmentId(), StepIndex: s.GetStepIndex()}
+
+	if s.GetAction() == healsv1.Action_ACTION_ROLLBACK {
+		ref := s.GetUndoRef()
+		res.UndoRef = ref
+		err := errors.New("forward_only")
+		if r.Rollback != nil {
+			err = safe(ctx, func(ctx context.Context) error { return r.Rollback(ctx, e.undo[ref].undo) })
+		}
+		if err != nil {
+			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
+		} else {
+			res.Outcome = healsv1.Outcome_OUTCOME_ROLLED_BACK
+			delete(e.undo, ref)
+		}
+	} else {
+		var undo any
+		err := safe(ctx, func(ctx context.Context) error {
+			var err error
+			undo, err = r.Apply(ctx, params)
+			return err
+		})
+		if err != nil {
+			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
+		} else {
+			ref := newRef()
+			e.undo[ref] = undoEntry{remedy: s.GetRemedy(), undo: undo}
+			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_APPLIED, ref
+		}
+	}
+	res.DurationMs = uint32(time.Since(started).Milliseconds())
+	return res
+}
+
+// safe runs a remedy with its deadline; a panic or an overrun is an error,
+// never a crash of the service.
+func safe(ctx context.Context, f func(context.Context) error) error {
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				done <- fmt.Errorf("remedy panicked: %v", p)
+			}
+		}()
+		done <- f(ctx)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func rejected(env *healsv1.SignedEnvelope, step *healsv1.TreatmentStep, reason admission.Reason) *healsv1.TreatmentResult {
+	if step == nil {
+		step = &healsv1.TreatmentStep{}
+		_ = proto.Unmarshal(env.GetPayload(), step)
+	}
+	return &healsv1.TreatmentResult{
+		TreatmentId: step.GetTreatmentId(), StepIndex: step.GetStepIndex(),
+		Outcome: healsv1.Outcome_OUTCOME_REJECTED, RejectReason: admission.Wire(reason),
+	}
+}
+
+func (e *executor) prune(now time.Time) {
+	for n, until := range e.nonces {
+		if now.After(until) {
+			delete(e.nonces, n)
+		}
+	}
+	kept := e.recent[:0]
+	for _, t := range e.recent {
+		if now.Sub(t) < time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	e.recent = kept
+}
+
+func newRef() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func short(err error) string {
+	s := err.Error()
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}

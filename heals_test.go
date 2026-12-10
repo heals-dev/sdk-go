@@ -1,0 +1,386 @@
+package heals
+
+import (
+	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/heals-dev/app/protocol/admission"
+	healsv1 "github.com/heals-dev/app/protocol/gen/go/heals/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// fakeHealer speaks protocol 1.2: Welcome with its version, acks when ack is
+// set, and pushes whatever the test sends on out to the current stream.
+type fakeHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	ack     atomic.Bool
+	hello   chan *healsv1.Hello
+	batches chan *healsv1.SignalBatch
+	results chan *healsv1.TreatmentResult
+	out     chan *healsv1.HealerMessage
+}
+
+func (h *fakeHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	ctx := stream.Context()
+	go func() {
+		for {
+			select {
+			case m := <-h.out:
+				_ = stream.Send(m)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		switch {
+		case msg.GetHello() != nil:
+			h.hello <- msg.GetHello()
+			w := &healsv1.Welcome{SessionId: "s", MaxBatchSize: 50, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
+			h.out <- &healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}
+		case msg.GetSignals() != nil:
+			b := msg.GetSignals()
+			h.batches <- b
+			if h.ack.Load() {
+				a := &healsv1.BatchAck{BatchId: b.GetBatchId(), Accepted: uint32(len(b.GetSignals()))}
+				h.out <- &healsv1.HealerMessage{Body: &healsv1.HealerMessage_BatchAck{BatchAck: a}}
+			}
+		case msg.GetTreatmentResult() != nil:
+			h.results <- msg.GetTreatmentResult()
+		}
+	}
+}
+
+func startHealer(t *testing.T, addr string, ack bool) (*fakeHealer, string, func()) {
+	t.Helper()
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &fakeHealer{hello: make(chan *healsv1.Hello, 4), batches: make(chan *healsv1.SignalBatch, 50),
+		results: make(chan *healsv1.TreatmentResult, 10), out: make(chan *healsv1.HealerMessage, 50)}
+	h.ack.Store(ack)
+	srv := grpc.NewServer()
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	var once sync.Once
+	stop := func() { once.Do(srv.Stop) }
+	t.Cleanup(stop)
+	return h, lis.Addr().String(), stop
+}
+
+// healerKey is a throwaway ML-DSA-87 key, with its public file for pinning.
+type healerKey struct {
+	sk   *mldsa.PrivateKey
+	file string
+}
+
+func newKey(t *testing.T) healerKey {
+	t.Helper()
+	sk, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(t.TempDir(), "healer.pub.json")
+	pub, _ := json.Marshal(map[string]string{"key_id": "healer-1", "algorithm": "ml-dsa-87", "public": base64.StdEncoding.EncodeToString(sk.PublicKey().Bytes())})
+	if err := os.WriteFile(f, pub, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return healerKey{sk, f}
+}
+
+func (k healerKey) treatment(t *testing.T, mod func(*healsv1.TreatmentStep)) *healsv1.HealerMessage {
+	t.Helper()
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce)
+	params, _ := structpb.NewStruct(map[string]any{"by": 2})
+	s := &healsv1.TreatmentStep{
+		TreatmentId: "t1", Patient: "checkout", Action: healsv1.Action_ACTION_APPLY, Remedy: "bump",
+		Params: params, IssuedAt: timestamppb.Now(), ExpiresAt: timestamppb.New(time.Now().Add(time.Minute)), Nonce: nonce,
+	}
+	if mod != nil {
+		mod(s)
+	}
+	payload, _ := proto.Marshal(s)
+	sig, err := k.sk.Sign(nil, payload, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &healsv1.SignedEnvelope{Payload: payload, KeyId: "healer-1", Signature: sig, Algorithm: "ml-dsa-87"}
+	return &healsv1.HealerMessage{Body: &healsv1.HealerMessage_Treatment{Treatment: &healsv1.TreatmentRequest{Envelope: env}}}
+}
+
+type counter struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (c *counter) get() int { c.mu.Lock(); defer c.mu.Unlock(); return c.n }
+
+func probe(t *testing.T, addr string, keys []string, c *counter) *Probe {
+	t.Helper()
+	p, err := New(Config{
+		Patient: "checkout", Healer: addr, HealerKeys: keys,
+		FlushEvery: 20 * time.Millisecond, MinBackoff: 20 * time.Millisecond, MaxBackoff: 200 * time.Millisecond,
+		RemedyTimeout: 200 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.Remedy(Remedy{
+		Name: "bump", Level: 2, Description: "Adds to a counter.",
+		Validate: func(params map[string]any) error {
+			if _, ok := params["by"].(float64); !ok {
+				return errors.New("by must be a number")
+			}
+			return nil
+		},
+		Apply: func(_ context.Context, params map[string]any) (any, error) {
+			by := int(params["by"].(float64))
+			c.mu.Lock()
+			c.n += by
+			c.mu.Unlock()
+			return by, nil
+		},
+		Rollback: func(_ context.Context, undo any) error {
+			c.mu.Lock()
+			c.n -= undo.(int)
+			c.mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	p.Start(ctx)
+	return p
+}
+
+func recv[T any](t *testing.T, ch chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out")
+	}
+	var zero T
+	return zero
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for range 250 {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("condition not met")
+}
+
+func TestHelloRemediesAndSignalsWithAcks(t *testing.T) {
+	h, addr, _ := startHealer(t, "", true)
+	p := probe(t, addr, nil, &counter{})
+
+	hello := recv(t, h.hello)
+	if hello.GetProbeKind() != "sdk-go" || hello.GetProtocolVersion() != "1.2" {
+		t.Fatalf("hello: %v", hello)
+	}
+	if rs := hello.GetRemedies(); len(rs) != 1 || rs[0].GetName() != "bump" || rs[0].GetLevel() != 2 ||
+		rs[0].GetReversibility() != healsv1.Reversibility_REVERSIBILITY_REVERSIBLE {
+		t.Fatalf("remedies: %v", rs)
+	}
+	waitFor(t, func() bool { return p.Status().State == "ready" })
+
+	if err := p.Crash("worker", "orders", errors.New("boom")); err != nil {
+		t.Fatal(err)
+	}
+	b := recv(t, h.batches)
+	s := b.GetSignals()[0]
+	if b.GetBatchId() != 1 || s.GetType() != "heals.signal.crash" || s.GetPatient() != "checkout" || len(s.GetFingerprint()) != 16 {
+		t.Fatalf("batch: %v", b)
+	}
+	if s.GetData().AsMap()["reason"] != "boom" {
+		t.Fatalf("data: %v", s.GetData())
+	}
+	waitFor(t, func() bool { return p.Status().Pending == 0 })
+}
+
+func TestUnackedSignalsAreResentAfterReconnect(t *testing.T) {
+	h, addr, stop := startHealer(t, "", false)
+	p := probe(t, addr, nil, &counter{})
+	recv(t, h.hello)
+	waitFor(t, func() bool { return p.Status().State == "ready" })
+
+	_ = p.Signal(Signal{Kind: "vital", Source: "worker", Subject: "queue", Severity: "warning"})
+	first := recv(t, h.batches)
+	waitFor(t, func() bool { return p.Status().Pending == 1 })
+
+	stop()
+	waitFor(t, func() bool { return p.Status().State != "ready" })
+	h2, _, _ := startHealer(t, addr, true)
+	recv(t, h2.hello)
+	again := recv(t, h2.batches)
+	if again.GetBatchId() != first.GetBatchId() || again.GetSignals()[0].GetId() != first.GetSignals()[0].GetId() {
+		t.Fatalf("resent %v, want %v", again, first)
+	}
+	waitFor(t, func() bool { return p.Status().Pending == 0 })
+}
+
+func TestSignedTreatmentRunsAndIsUndone(t *testing.T) {
+	h, addr, _ := startHealer(t, "", true)
+	key := newKey(t)
+	c := &counter{}
+	p := probe(t, addr, []string{key.file}, c)
+	recv(t, h.hello)
+	waitFor(t, func() bool { return p.Status().State == "ready" })
+
+	h.out <- key.treatment(t, nil)
+	r := recv(t, h.results)
+	if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || len(r.GetUndoRef()) != 32 || c.get() != 2 {
+		t.Fatalf("apply: %v, count %d", r, c.get())
+	}
+	h.out <- key.treatment(t, func(s *healsv1.TreatmentStep) {
+		s.Action, s.UndoRef, s.StepIndex, s.Params = healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef(), 1000, nil
+	})
+	if u := recv(t, h.results); u.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK || c.get() != 0 {
+		t.Fatalf("undo: %v, count %d", u, c.get())
+	}
+}
+
+func TestRefusals(t *testing.T) {
+	h, addr, _ := startHealer(t, "", true)
+	key, other := newKey(t), newKey(t)
+	c := &counter{}
+	p := probe(t, addr, []string{key.file}, c)
+	recv(t, h.hello)
+	waitFor(t, func() bool { return p.Status().State == "ready" })
+
+	want := func(msg *healsv1.HealerMessage, reason healsv1.RejectReason) {
+		t.Helper()
+		h.out <- msg
+		if r := recv(t, h.results); r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED || r.GetRejectReason() != reason {
+			t.Fatalf("want %v, got %v", reason, r)
+		}
+	}
+	want(other.treatment(t, nil), healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE)
+	want(key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = "drop_tables" }), healsv1.RejectReason_REJECT_REASON_UNKNOWN_REMEDY)
+	want(key.treatment(t, func(s *healsv1.TreatmentStep) { s.Patient = "payments" }), healsv1.RejectReason_REJECT_REASON_PATIENT_MISMATCH)
+	want(key.treatment(t, func(s *healsv1.TreatmentStep) { s.Params, _ = structpb.NewStruct(map[string]any{"by": "two"}) }), healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS)
+	p.SetKillSwitch(true)
+	want(key.treatment(t, nil), healsv1.RejectReason_REJECT_REASON_KILL_SWITCH)
+	p.SetKillSwitch(false)
+	if c.get() != 0 {
+		t.Fatalf("nothing should have run; count %d", c.get())
+	}
+}
+
+func TestWithoutPinnedKeysNothingRuns(t *testing.T) {
+	h, addr, _ := startHealer(t, "", true)
+	key := newKey(t)
+	c := &counter{}
+	p := probe(t, addr, nil, c)
+	recv(t, h.hello)
+	waitFor(t, func() bool { return p.Status().State == "ready" })
+	h.out <- key.treatment(t, nil)
+	if r := recv(t, h.results); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE || c.get() != 0 {
+		t.Fatalf("got %v", r)
+	}
+}
+
+func TestRemediesThatPanicOrHangAreFailures(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remedies := map[string]Remedy{
+		"panics": {Name: "panics", Description: "x", Reversibility: ForwardOnly, Apply: func(context.Context, map[string]any) (any, error) { panic("oops") }},
+		"hangs": {Name: "hangs", Description: "x", Reversibility: ForwardOnly, Apply: func(ctx context.Context, _ map[string]any) (any, error) {
+			<-ctx.Done()
+			time.Sleep(10 * time.Millisecond)
+			return nil, nil
+		}},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: 100 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	env := func(remedy string) *healsv1.SignedEnvelope {
+		return key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = remedy }).GetTreatment().GetEnvelope()
+	}
+	if r := e.handle(context.Background(), "checkout", env("panics")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "remedy panicked: oops" {
+		t.Fatalf("panic: %v", r)
+	}
+	if r := e.handle(context.Background(), "checkout", env("hangs")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "context deadline exceeded" {
+		t.Fatalf("hang: %v", r)
+	}
+}
+
+func TestConfigAndRemedyChecks(t *testing.T) {
+	if _, err := New(Config{Patient: "p"}); err == nil {
+		t.Error("New without a healer address must fail")
+	}
+	if _, err := New(Config{Patient: "p", Healer: "x", HealerKeys: []string{"/nonexistent.json"}}); err == nil {
+		t.Error("New with a missing key file must fail")
+	}
+	p, _ := New(Config{Patient: "p", Healer: "127.0.0.1:1"})
+	noop := func(context.Context, map[string]any) (any, error) { return nil, nil }
+	bad := []Remedy{
+		{Description: "x", Apply: noop},
+		{Name: "a", Apply: noop},
+		{Name: "a", Description: "x"},
+		{Name: "a", Description: "x", Level: 5, Apply: noop},
+		{Name: "a", Description: "x", Apply: noop}, // reversible by default, so it needs Rollback
+	}
+	for i, r := range bad {
+		if err := p.Remedy(r); err == nil {
+			t.Errorf("remedy %d: want an error", i)
+		}
+	}
+	ok := Remedy{Name: "restart", Description: "x", Reversibility: ForwardOnly, Apply: noop}
+	if err := p.Remedy(ok); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Remedy(ok); err == nil {
+		t.Error("a duplicate name must fail")
+	}
+	if err := p.Signal(Signal{Kind: "crash", Source: "w"}); err == nil {
+		t.Error("signals before Start must fail")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.Start(ctx)
+	if err := p.Remedy(Remedy{Name: "late", Description: "x", Reversibility: ForwardOnly, Apply: noop}); err == nil {
+		t.Error("remedies after Start must fail")
+	}
+	if err := p.Signal(Signal{Kind: "crash", Source: "w", Severity: "fatal"}); err == nil {
+		t.Error("an unknown severity must fail")
+	}
+	if err := p.Signal(Signal{Source: "w"}); err == nil {
+		t.Error("a signal without a kind must fail")
+	}
+}
