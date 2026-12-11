@@ -40,14 +40,20 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 
 - **Dials out.** The service opens no port. Mutual TLS with the heals profile
   (TLS 1.3, P-384 + ML-KEM-1024 hybrid key exchange only, CNSA 2.0; the
-  probe never falls back to a classical group). Without TLS the probe
+  probe never falls back to a classical group). The healer's certificate must
+  chain to your CA, match the host name, and carry the URI SAN
+  `spiffe://heals.dev/healer` (`heals.VerifyHealer` names another), so no
+  other certificate from the same CA can pose as the healer. Without TLS the probe
   connects only to a healer on loopback (127.0.0.0/8, ::1, localhost);
   `heals.New` refuses any other address.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384), this
-  patient, not expired, not replayed, a registered remedy, the kill switch off
+  patient, not expired (expired more than 30 s ago, issued more than 30 s in
+  the future, valid for more than 300 s, or issued before this probe started:
+  so a captured step can't be replayed after a restart), not replayed, a
+  registered remedy, the kill switch off
   (`probe.SetKillSwitch`), within the rate limit (6 a minute), and the remedy's
   own `Validate`. A remedy runs with a deadline (10 s); a panic or an overrun is
   reported as a failure, never a crash of your service. Undo data stays here.

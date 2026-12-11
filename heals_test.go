@@ -455,3 +455,42 @@ func TestPlaintextOnlyToALoopbackHealer(t *testing.T) {
 		t.Error("a remedy description that is not UTF-8 must fail")
 	}
 }
+
+// A restart empties the nonce store, so a new executor refuses a step issued
+// before it started (expired), and a step valid for too long or issued in
+// the future is refused too.
+func TestNoReplayAfterARestart(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := 0
+	remedies := map[string]Remedy{"bump": {Name: "bump", Description: "x", Reversibility: ForwardOnly,
+		Apply: func(context.Context, map[string]any) (any, error) { runs++; return nil, nil }}}
+	cfg := Config{Patient: "checkout", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	issued := time.Now().Add(-time.Minute)
+	env := key.treatment(t, func(s *healsv1.TreatmentStep) { s.IssuedAt = timestamppb.New(issued) }).GetTreatment().GetEnvelope()
+
+	first := newExecutor(cfg, keys, remedies)
+	first.started = issued.Add(-time.Minute) // running before the step was issued
+	if r := first.handle(context.Background(), "checkout", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("first run: %v", r)
+	}
+	restarted := newExecutor(cfg, keys, remedies)
+	if r := restarted.handle(context.Background(), "checkout", env); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED {
+		t.Fatalf("after a restart: %v", r)
+	}
+	for name, mod := range map[string]func(*healsv1.TreatmentStep){
+		"lifetime over 300 s":  func(s *healsv1.TreatmentStep) { s.ExpiresAt = timestamppb.New(time.Now().Add(10 * time.Minute)) },
+		"issued in the future": func(s *healsv1.TreatmentStep) { s.IssuedAt = timestamppb.New(time.Now().Add(2 * time.Minute)) },
+	} {
+		r := restarted.handle(context.Background(), "checkout", key.treatment(t, mod).GetTreatment().GetEnvelope())
+		if r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED {
+			t.Errorf("%s: %v", name, r)
+		}
+	}
+	if runs != 1 {
+		t.Fatalf("runs: %d", runs)
+	}
+}

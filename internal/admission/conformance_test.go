@@ -47,6 +47,7 @@ type vectors struct {
 			Patient           string   `json:"patient"`
 			Registered        []string `json:"registered"`
 			SeenNoncesHex     []string `json:"seen_nonces_hex"`
+			StoreStartedAt    string   `json:"store_started_at"`
 			ValidParams       bool     `json:"valid_params"`
 			WithinLimits      bool     `json:"within_limits"`
 		} `json:"context"`
@@ -157,12 +158,17 @@ func TestAdmissionOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.Name, err)
 		}
+		started, err := time.Parse(time.RFC3339, c.Context.StoreStartedAt)
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
 		cx := c.Context
 		ctx := admission.Context{
 			Keys:              keys,
 			AllowedAlgorithms: cx.AllowedAlgorithms,
 			Patient:           cx.Patient,
 			Now:               now,
+			StoreStartedAt:    started,
 			SeenNonce:         func(n []byte) bool { return slices.Contains(cx.SeenNoncesHex, hex.EncodeToString(n)) },
 			Registered:        func(r string) bool { return slices.Contains(cx.Registered, r) },
 			KillSwitch:        cx.KillSwitch,

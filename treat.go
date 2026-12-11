@@ -28,8 +28,11 @@ type executor struct {
 	mu     sync.Mutex
 	kill   bool
 	nonces map[string]time.Time
-	recent []time.Time
-	undo   map[string]undoEntry
+	// started is when nonces was created: steps issued before it are
+	// refused, so a restart (an empty store) can't readmit a step that ran.
+	started time.Time
+	recent  []time.Time
+	undo    map[string]undoEntry
 }
 
 type undoEntry struct {
@@ -41,7 +44,7 @@ func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]
 	e := &executor{
 		keys: keys, remedies: remedies, patient: cfg.Patient, perMin: cfg.MaxTreatmentsPerMinute,
 		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now, kill: cfg.KillSwitch,
-		nonces: map[string]time.Time{}, undo: map[string]undoEntry{},
+		nonces: map[string]time.Time{}, started: time.Now(), undo: map[string]undoEntry{},
 	}
 	if e.perMin <= 0 {
 		e.perMin = 6
@@ -67,13 +70,14 @@ func (e *executor) handle(ctx context.Context, patient string, env *healsv1.Sign
 
 	var params map[string]any
 	step, reason := admission.Admit(env, admission.Context{
-		Keys:         e.keys,
-		Patient:      patient,
-		Now:          now,
-		SeenNonce:    func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
-		Registered:   func(name string) bool { _, ok := e.remedies[name]; return ok },
-		KillSwitch:   e.kill,
-		WithinLimits: func(*healsv1.TreatmentStep) bool { return len(e.recent) < e.perMin },
+		Keys:           e.keys,
+		Patient:        patient,
+		Now:            now,
+		StoreStartedAt: e.started,
+		SeenNonce:      func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
+		Registered:     func(name string) bool { _, ok := e.remedies[name]; return ok },
+		KillSwitch:     e.kill,
+		WithinLimits:   func(*healsv1.TreatmentStep) bool { return len(e.recent) < e.perMin },
 		Validate: func(s *healsv1.TreatmentStep) error {
 			params = s.GetParams().AsMap()
 			return e.validate(s, params)

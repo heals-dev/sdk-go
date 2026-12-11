@@ -46,8 +46,15 @@ const (
 // DefaultAllowed is CNSA-approved only: Ed25519 must be allowed explicitly.
 var DefaultAllowed = []string{MLDSA87, ECDSAP384}
 
-// Skew is how long after expires_at a step is still accepted.
+// Skew is how far clocks may disagree: a step is still accepted this long
+// after expires_at, and may be issued this far in the future.
 const Skew = 30 * time.Second
+
+// MaxLifetime is the longest a step may be valid, from issued_at to
+// expires_at. With StoreStartedAt it keeps every admissible step inside the
+// life of the probe's in-memory nonce store, so a restart can't readmit a
+// step that already ran.
+const MaxLifetime = 300 * time.Second
 
 // Key is a pinned healer key: its algorithm and raw public key.
 type Key struct {
@@ -61,11 +68,15 @@ type Context struct {
 	AllowedAlgorithms []string // nil means DefaultAllowed
 	Patient           string
 	Now               time.Time
-	SeenNonce         func(nonce []byte) bool
-	Registered        func(remedy string) bool
-	KillSwitch        bool
-	WithinLimits      func(step *healsv1.TreatmentStep) bool
-	Validate          func(step *healsv1.TreatmentStep) error
+	// StoreStartedAt is when the probe's nonce store was created. A step
+	// issued before it (less Skew) is expired: the store can't know whether
+	// it already ran. Every probe sets it; the zero time sets no bound.
+	StoreStartedAt time.Time
+	SeenNonce      func(nonce []byte) bool
+	Registered     func(remedy string) bool
+	KillSwitch     bool
+	WithinLimits   func(step *healsv1.TreatmentStep) bool
+	Validate       func(step *healsv1.TreatmentStep) error
 }
 
 // Admit runs every check in order. It returns the decoded step and an empty
@@ -77,7 +88,7 @@ func Admit(env *healsv1.SignedEnvelope, ctx Context) (*healsv1.TreatmentStep, Re
 		return nil, BadSignature
 	case step.GetPatient() != ctx.Patient:
 		return step, PatientMismatch
-	case !fresh(step, ctx.Now):
+	case !fresh(step, ctx.Now, ctx.StoreStartedAt):
 		return step, Expired
 	case ctx.SeenNonce(step.GetNonce()):
 		return step, Replay
@@ -129,11 +140,15 @@ func signatureValid(key Key, payload, sig []byte) bool {
 	return false
 }
 
-func fresh(step *healsv1.TreatmentStep, now time.Time) bool {
-	if step.GetExpiresAt() == nil {
+func fresh(step *healsv1.TreatmentStep, now, storeStarted time.Time) bool {
+	if step.GetExpiresAt() == nil || step.GetIssuedAt() == nil {
 		return false
 	}
-	return !now.After(step.GetExpiresAt().AsTime().Add(Skew))
+	issued, expires := step.GetIssuedAt().AsTime(), step.GetExpiresAt().AsTime()
+	return !now.After(expires.Add(Skew)) &&
+		!issued.After(now.Add(Skew)) &&
+		expires.Sub(issued) <= MaxLifetime &&
+		!issued.Before(storeStarted.Add(-Skew))
 }
 
 // Wire is the protocol enum for a reason.

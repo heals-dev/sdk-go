@@ -132,7 +132,14 @@ func (h *tlsHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage
 
 func startTLSHealer(t *testing.T, ca *testCA) (*tlsHealer, string) {
 	t.Helper()
-	certFile, keyFile := ca.leaf(t, "healer", "localhost", "")
+	return startTLSHealerAs(t, ca, HealerID)
+}
+
+// startTLSHealerAs starts a healer whose certificate (for localhost, from
+// ca) carries uri as its URI SAN, or none.
+func startTLSHealerAs(t *testing.T, ca *testCA, uri string) (*tlsHealer, string) {
+	t.Helper()
+	certFile, keyFile := ca.leaf(t, "healer", "localhost", uri)
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +219,7 @@ func mutualTLS(t *testing.T, alg string) {
 // the probe never falls back to a key exchange without ML-KEM-1024.
 func TestAServerWithoutMLKEM1024IsRefused(t *testing.T) {
 	ca := newCA(t)
-	certFile, keyFile := ca.leaf(t, "healer", "localhost", "")
+	certFile, keyFile := ca.leaf(t, "healer", "localhost", HealerID)
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		t.Fatal(err)
@@ -306,4 +313,49 @@ func TestClientTLSErrors(t *testing.T) {
 	if _, err := ClientTLS(certFile, keyFile, empty); err == nil {
 		t.Error("CA without certificates: want an error")
 	}
+}
+
+// A certificate from the healer's CA, for the right host name, is not enough:
+// it must also carry the healer's identity.
+func TestAServerWithoutTheHealerIdentityIsRefused(t *testing.T) {
+	for _, uri := range []string{"", "spiffe://heals.dev/patient/checkout"} {
+		ca := newCA(t)
+		h, addr := startTLSHealerAs(t, ca, uri)
+		certFile, keyFile := ca.leaf(t, "probe", "", "spiffe://heals.dev/probe/k8s")
+		tlsCfg, err := ClientTLS(certFile, keyFile, filepath.Join(ca.dir, "ca.crt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsCfg.ServerName = "localhost"
+		conn, err := tls.Dial("tcp", addr, tlsCfg)
+		if err == nil {
+			_ = conn.Close()
+			t.Fatalf("uri %q: connected to a server that is not the healer", uri)
+		}
+		if !strings.Contains(err.Error(), "healer identity") {
+			t.Fatalf("uri %q: got %v, want a healer identity error", uri, err)
+		}
+		select {
+		case <-h.states:
+			t.Fatalf("uri %q: the stream reached the server", uri)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func TestVerifyHealerTakesAnotherIdentity(t *testing.T) {
+	ca := newCA(t)
+	_, addr := startTLSHealerAs(t, ca, "spiffe://example.org/healer")
+	certFile, keyFile := ca.leaf(t, "probe", "", "spiffe://heals.dev/probe/k8s")
+	tlsCfg, err := ClientTLS(certFile, keyFile, filepath.Join(ca.dir, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg.ServerName = "localhost"
+	tlsCfg.VerifyConnection = VerifyHealer("spiffe://example.org/healer")
+	conn, err := tls.Dial("tcp", addr, tlsCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
 }

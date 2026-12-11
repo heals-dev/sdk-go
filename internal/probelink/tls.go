@@ -27,7 +27,29 @@ func Profile() *tls.Config {
 	}
 }
 
-// ClientTLS loads a client certificate and the CA that pins the healer.
+// HealerID is the identity a healer's certificate carries, as a URI SAN.
+const HealerID = "spiffe://heals.dev/healer"
+
+// VerifyHealer returns a tls.Config.VerifyConnection hook that accepts the
+// server only if its certificate carries id as a URI SAN. It runs after Go's
+// own chain and host name checks, so another certificate from the same CA
+// can't stand in for the healer.
+func VerifyHealer(id string) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("healer identity: no server certificate")
+		}
+		for _, u := range cs.PeerCertificates[0].URIs {
+			if u.String() == id {
+				return nil
+			}
+		}
+		return fmt.Errorf("healer identity: the server certificate does not name %s", id)
+	}
+}
+
+// ClientTLS loads a client certificate and the CA that pins the healer, and
+// requires the healer's identity (HealerID) in its certificate.
 func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -44,5 +66,6 @@ func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 	cfg := Profile()
 	cfg.Certificates = []tls.Certificate{cert}
 	cfg.RootCAs = roots
+	cfg.VerifyConnection = VerifyHealer(HealerID)
 	return cfg, nil
 }

@@ -174,9 +174,21 @@ func (p *Probe) Status() Status {
 	return Status{State: s.Status, Session: s.Session, Buffered: s.Buffered, Pending: s.Pending}
 }
 
+// HealerID is the identity the healer's certificate must carry, as a URI
+// SAN, by default.
+const HealerID = link.HealerID
+
 // ClientTLS loads a client certificate and the CA that pins the healer,
-// with the heals TLS profile (TLS 1.3 only, hybrid post-quantum key
-// exchange first).
+// with the heals TLS profile (TLS 1.3 only, P-384 + ML-KEM-1024 hybrid key
+// exchange only). The healer's certificate must chain to the CA, match the
+// host name, and carry HealerID as a URI SAN; use VerifyHealer for another
+// identity.
 func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 	return link.ClientTLS(certFile, keyFile, caFile)
 }
+
+// VerifyHealer returns a VerifyConnection hook that requires id, instead of
+// HealerID, in the healer's certificate:
+//
+//	cfg.VerifyConnection = heals.VerifyHealer("spiffe://example.org/healer")
+func VerifyHealer(id string) func(tls.ConnectionState) error { return link.VerifyHealer(id) }
