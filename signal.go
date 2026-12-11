@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/sdk-go/internal/fingerprint"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
@@ -52,10 +54,7 @@ func (p *Probe) Signal(s Signal) error {
 func (p *Probe) Crash(source, subject string, err error) error {
 	reason := ""
 	if err != nil {
-		reason = err.Error()
-		if len(reason) > 200 {
-			reason = reason[:200]
-		}
+		reason = cut(err.Error(), 200)
 	}
 	return p.Signal(Signal{Kind: "crash", Source: source, Subject: subject, Severity: "error", Data: map[string]any{"reason": reason}})
 }
@@ -74,6 +73,9 @@ func (p *Probe) wire(s Signal) (*healsv1.Signal, error) {
 	if s.At.IsZero() {
 		s.At = time.Now()
 	}
+	// Protobuf strings must be valid UTF-8: one bad string would make every
+	// batch that holds it fail to send.
+	s.Kind, s.Source, s.Subject = valid(s.Kind), valid(s.Source), valid(s.Subject)
 	data, err := structpb.NewStruct(s.Data)
 	if err != nil {
 		return nil, fmt.Errorf("heals: signal data: %w", err)
@@ -83,6 +85,21 @@ func (p *Probe) wire(s Signal) (*healsv1.Signal, error) {
 		Time: timestamppb.New(s.At), Data: data, Patient: p.cfg.Patient, Severity: sev,
 		Fingerprint: fingerprint.Of(p.cfg.Patient, s.Kind, s.Source, s.Subject),
 	}, nil
+}
+
+// valid replaces bytes that are not UTF-8 with U+FFFD.
+func valid(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+
+// cut makes s valid UTF-8 and at most n bytes, cutting on a rune boundary.
+func cut(s string, n int) string {
+	s = valid(s)
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func newID() string {

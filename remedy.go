@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"unicode/utf8"
 
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 )
@@ -65,6 +66,8 @@ func (r *Remedy) check() error {
 	switch {
 	case r.Name == "":
 		return errors.New("heals: a remedy needs a name")
+	case !utf8.ValidString(r.Name) || !utf8.ValidString(r.Description):
+		return errors.New("heals: a remedy's name and description must be valid UTF-8")
 	case r.Level > 4:
 		return fmt.Errorf("heals: remedy %q: level must be 0 to 4", r.Name)
 	case r.Description == "":

@@ -40,7 +40,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 
 - **Dials out.** The service opens no port. Mutual TLS with the heals profile
   (TLS 1.3, P-384 + ML-KEM-1024 hybrid key exchange only, CNSA 2.0; the
-  probe never falls back to a classical group).
+  probe never falls back to a classical group). Without TLS the probe
+  connects only to a healer on loopback (127.0.0.0/8, ::1, localhost);
+  `heals.New` refuses any other address.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect.
 - **Treatments are checked here first**, in the order every heals probe uses:
@@ -49,6 +51,10 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   (`probe.SetKillSwitch`), within the rate limit (6 a minute), and the remedy's
   own `Validate`. A remedy runs with a deadline (10 s); a panic or an overrun is
   reported as a failure, never a crash of your service. Undo data stays here.
+  At most 4 steps run at once; a step past that is refused (`rate_limited`)
+  without running.
+- **Text is made valid UTF-8** before it goes out (bad bytes become U+FFFD),
+  and cut on a character boundary, so one bad string can't stop the link.
 - **Params arrive as JSON:** string keys, strings, booleans, numbers as `float64`.
 
 Without `HealerKeys` the probe reports signals but runs nothing.

@@ -1,0 +1,173 @@
+package probelink
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+)
+
+// floodHealer welcomes the probe, sends n treatment requests at once, and
+// hands back every result. With hangUp it ends the session right after.
+type floodHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	n       int
+	hangUp  bool
+	results chan *healsv1.TreatmentResult
+	once    sync.Once
+}
+
+func (h *floodHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	if _, err := stream.Recv(); err != nil {
+		return nil
+	}
+	w := &healsv1.Welcome{SessionId: "s-flood", MaxBatchSize: 10, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
+	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
+	first := false
+	h.once.Do(func() { first = true })
+	if first {
+		for i := range h.n {
+			payload, _ := proto.Marshal(&healsv1.TreatmentStep{TreatmentId: fmt.Sprintf("t%d", i)})
+			req := &healsv1.TreatmentRequest{Envelope: &healsv1.SignedEnvelope{Payload: payload}}
+			_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Treatment{Treatment: req}})
+		}
+	}
+	if h.hangUp {
+		return nil
+	}
+	for {
+		m, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		if r := m.GetTreatmentResult(); r != nil {
+			h.results <- r
+		}
+	}
+}
+
+func startFlood(t *testing.T, h *floodHealer) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return lis.Addr().String()
+}
+
+// blocking returns a Treat that holds every step until release is closed,
+// and records how many ran at once.
+func blocking(release <-chan struct{}, now, peak *atomic.Int32) func(context.Context, string, *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+	return func(_ context.Context, _ string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+		n := now.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		<-release
+		now.Add(-1)
+		step := &healsv1.TreatmentStep{}
+		_ = proto.Unmarshal(env.GetPayload(), step)
+		return &healsv1.TreatmentResult{TreatmentId: step.GetTreatmentId(), Outcome: healsv1.Outcome_OUTCOME_APPLIED}
+	}
+}
+
+func TestTreatmentsPastTheBoundAreRefusedWithoutRunning(t *testing.T) {
+	h := &floodHealer{n: 10, results: make(chan *healsv1.TreatmentResult, 20)}
+	addr := startFlood(t, h)
+	release := make(chan struct{})
+	var now, peak atomic.Int32
+	cfg := testConfig(addr)
+	cfg.Treat = blocking(release, &now, &peak)
+	runLink(t, cfg)
+
+	refused := map[string]bool{}
+	for len(refused) < 10-MaxTreatments {
+		select {
+		case r := <-h.results:
+			if r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED || r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+				t.Fatalf("before release, got %v", r)
+			}
+			if !strings.HasPrefix(r.GetTreatmentId(), "t") {
+				t.Fatalf("refusal without the step's id: %v", r)
+			}
+			refused[r.GetTreatmentId()] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d refusals", len(refused))
+		}
+	}
+	close(release)
+	for applied := 0; applied < MaxTreatments; {
+		select {
+		case r := <-h.results:
+			if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || refused[r.GetTreatmentId()] {
+				t.Fatalf("after release, got %v", r)
+			}
+			applied++
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d applied", applied)
+		}
+	}
+	if p := peak.Load(); p > MaxTreatments {
+		t.Fatalf("%d steps ran at once, want at most %d", p, MaxTreatments)
+	}
+}
+
+func TestStepsThatOutliveTheSessionDoNotBlock(t *testing.T) {
+	h := &floodHealer{n: MaxTreatments, hangUp: true, results: make(chan *healsv1.TreatmentResult, 20)}
+	addr := startFlood(t, h)
+	release := make(chan struct{})
+	var now, peak atomic.Int32
+	cfg := testConfig(addr)
+	cfg.Treat = blocking(release, &now, &peak)
+	l := runLink(t, cfg)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for l.running() < MaxTreatments {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d steps started", l.running())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The healer hung up; let the link see it, then finish the steps.
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	deadline = time.Now().Add(5 * time.Second)
+	for l.running() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d steps still hold a slot: their results block", l.running())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPlaintextOnlyToLoopback(t *testing.T) {
+	for _, ok := range []string{"127.0.0.1:7443", "127.9.9.9:1", "[::1]:7443", "localhost:7443"} {
+		if err := CheckPlaintext(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"healer.internal:7443", "10.0.0.5:7443", "[2001:db8::1]:7443", "0.0.0.0:7443", "localhost.evil.example:1"} {
+		if err := CheckPlaintext(bad); err == nil {
+			t.Errorf("%s: plaintext allowed", bad)
+		}
+	}
+	l := New(testConfig("192.0.2.1:7443"))
+	if err := l.session(context.Background()); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("session to a remote healer in plaintext: %v", err)
+	}
+}

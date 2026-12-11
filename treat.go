@@ -201,9 +201,5 @@ func newRef() string {
 }
 
 func short(err error) string {
-	s := err.Error()
-	if len(s) > 200 {
-		s = s[:200]
-	}
-	return s
+	return cut(err.Error(), 200)
 }

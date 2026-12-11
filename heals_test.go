@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,10 +13,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/sdk-go/internal/admission"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
@@ -344,7 +347,7 @@ func TestConfigAndRemedyChecks(t *testing.T) {
 	if _, err := New(Config{Patient: "p"}); err == nil {
 		t.Error("New without a healer address must fail")
 	}
-	if _, err := New(Config{Patient: "p", Healer: "x", HealerKeys: []string{"/nonexistent.json"}}); err == nil {
+	if _, err := New(Config{Patient: "p", Healer: "127.0.0.1:1", HealerKeys: []string{"/nonexistent.json"}}); err == nil {
 		t.Error("New with a missing key file must fail")
 	}
 	p, _ := New(Config{Patient: "p", Healer: "127.0.0.1:1"})
@@ -382,5 +385,73 @@ func TestConfigAndRemedyChecks(t *testing.T) {
 	}
 	if err := p.Signal(Signal{Source: "w"}); err == nil {
 		t.Error("a signal without a kind must fail")
+	}
+}
+
+func TestBadUTF8NeverStopsTheLink(t *testing.T) {
+	h, addr, _ := startHealer(t, "", true)
+	p := probe(t, addr, nil, &counter{})
+	waitFor(t, func() bool { return p.Status().State == "ready" })
+
+	bad := "ord\xffers"
+	if err := p.Signal(Signal{Kind: "vit\xc3", Source: "work\xfeer", Subject: bad}); err != nil {
+		t.Fatal(err)
+	}
+	// A reason of 199 ASCII bytes and a 2-byte rune: a byte cut would split it.
+	long := strings.Repeat("a", 199) + "é" + "\xff"
+	if err := p.Crash("worker", "orders", errors.New(long)); err != nil {
+		t.Fatalf("crash with a long non-ASCII reason: %v", err)
+	}
+	got := map[string]*healsv1.Signal{}
+	for len(got) < 2 {
+		for _, s := range recv(t, h.batches).GetSignals() {
+			got[s.GetType()] = s
+		}
+	}
+	s := got["heals.signal.vit�"]
+	if s == nil || s.GetSource() != "work�er" || s.GetSubject() != "ord�ers" {
+		t.Fatalf("signals: %v", got)
+	}
+	reason := got["heals.signal.crash"].GetData().AsMap()["reason"].(string)
+	if reason != strings.Repeat("a", 199) || !utf8.ValidString(reason) {
+		t.Fatalf("reason cut mid-rune: %q", reason)
+	}
+	if err := p.Crash("worker", "orders", errors.New("after")); err != nil {
+		t.Fatal(err)
+	}
+	if r := recv(t, h.batches).GetSignals()[0].GetData().AsMap()["reason"]; r != "after" {
+		t.Fatalf("the link stopped after a bad signal: %v", r)
+	}
+}
+
+func TestCutKeepsRunesWhole(t *testing.T) {
+	cases := map[string]string{"héllo": "h", "ab": "ab", "a\xffb": "a�b", "日本": ""}
+	for in, want := range cases {
+		n := 2
+		if in == "a\xffb" {
+			n = 10
+		}
+		if got := cut(in, n); got != want {
+			t.Errorf("cut(%q, %d) = %q, want %q", in, n, got, want)
+		}
+	}
+}
+
+func TestPlaintextOnlyToALoopbackHealer(t *testing.T) {
+	for _, addr := range []string{"healer.internal:7443", "10.1.2.3:7443"} {
+		if _, err := New(Config{Patient: "p", Healer: addr}); err == nil || !strings.Contains(err.Error(), "loopback") {
+			t.Errorf("%s in plaintext: %v", addr, err)
+		}
+	}
+	if _, err := New(Config{Patient: "p", Healer: "healer.internal:7443", TLS: &tls.Config{MinVersion: tls.VersionTLS13}}); err != nil {
+		t.Errorf("TLS to a remote healer: %v", err)
+	}
+	if _, err := New(Config{Patient: "p\xff", Healer: "127.0.0.1:1"}); err == nil {
+		t.Error("a patient name that is not UTF-8 must fail")
+	}
+	noop := func(context.Context, map[string]any) (any, error) { return nil, nil }
+	p, _ := New(Config{Patient: "p", Healer: "127.0.0.1:1"})
+	if err := p.Remedy(Remedy{Name: "a", Description: "bad \xff", Apply: noop, Reversibility: ForwardOnly}); err == nil {
+		t.Error("a remedy description that is not UTF-8 must fail")
 	}
 }

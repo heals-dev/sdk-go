@@ -33,6 +33,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/heals-dev/sdk-go/internal/admission"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
@@ -46,7 +47,7 @@ const Version = "0.1.0"
 type Config struct {
 	Patient    string      // the service's patient name
 	Healer     string      // host:port of the healer
-	TLS        *tls.Config // mutual TLS (ClientTLS); nil means plaintext, which the healer accepts only on loopback
+	TLS        *tls.Config // mutual TLS (ClientTLS); nil means plaintext, allowed only to a loopback healer
 	HealerKeys []string    // public key files of the healer to pin; without them no treatment runs
 	KillSwitch bool        // start with treatments refused
 
@@ -78,6 +79,14 @@ type Probe struct {
 func New(cfg Config) (*Probe, error) {
 	if cfg.Patient == "" || cfg.Healer == "" {
 		return nil, errors.New("heals: Config.Patient and Config.Healer are required")
+	}
+	if !utf8.ValidString(cfg.Patient) {
+		return nil, errors.New("heals: Config.Patient must be valid UTF-8")
+	}
+	if cfg.TLS == nil {
+		if err := link.CheckPlaintext(cfg.Healer); err != nil {
+			return nil, fmt.Errorf("heals: %w", err)
+		}
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
