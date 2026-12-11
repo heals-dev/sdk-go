@@ -338,8 +338,65 @@ func TestRemediesThatPanicOrHangAreFailures(t *testing.T) {
 	if r := e.handle(context.Background(), "checkout", env("panics")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "remedy panicked: oops" {
 		t.Fatalf("panic: %v", r)
 	}
-	if r := e.handle(context.Background(), "checkout", env("hangs")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "context deadline exceeded" {
+	if r := e.handle(context.Background(), "checkout", env("hangs")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || !strings.HasPrefix(r.GetDetail(), "overran deadline") {
 		t.Fatalf("hang: %v", r)
+	}
+}
+
+// A remedy that completes after its deadline is reported FAILED, but its
+// undo is kept under the reported ref, so the healer can still roll it back;
+// and an undo is used up when its rollback starts, so it can't run twice.
+func TestALateRemedyKeepsItsUndoAndUndoRunsOnce(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var rolledBack []any
+	remedies := map[string]Remedy{
+		"slow": {Name: "slow", Description: "x", Reversibility: Reversible,
+			Apply: func(ctx context.Context, _ map[string]any) (any, error) {
+				<-ctx.Done()
+				time.Sleep(50 * time.Millisecond)
+				return "previous", nil
+			},
+			Rollback: func(_ context.Context, undo any) error {
+				mu.Lock()
+				defer mu.Unlock()
+				rolledBack = append(rolledBack, undo)
+				return errors.New("target busy")
+			}},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: 100 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	apply := key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = "slow" }).GetTreatment().GetEnvelope()
+	r := e.handle(context.Background(), "checkout", apply)
+	if r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetUndoRef() == "" || !strings.HasPrefix(r.GetDetail(), "overran deadline") {
+		t.Fatalf("late apply: %v", r)
+	}
+	ref := r.GetUndoRef()
+	waitFor(t, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		_, ok := e.undo[ref]
+		return ok
+	})
+	rollback := func() *healsv1.TreatmentResult {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			s.Remedy, s.Action, s.UndoRef = "slow", healsv1.Action_ACTION_ROLLBACK, ref
+		}).GetTreatment().GetEnvelope()
+		return e.handle(context.Background(), "checkout", env)
+	}
+	if r := rollback(); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "target busy" {
+		t.Fatalf("first rollback: %v", r)
+	}
+	if r := rollback(); r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED {
+		t.Fatalf("a used undo must not run again: %v", r)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(rolledBack) != 1 || rolledBack[0] != "previous" {
+		t.Fatalf("rollbacks: %v", rolledBack)
 	}
 }
 

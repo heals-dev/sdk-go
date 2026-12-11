@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
@@ -88,6 +89,10 @@ type Link struct {
 
 	// slots holds one token for each treatment step running (MaxTreatments).
 	slots chan struct{}
+	// refusedUnsent counts busy refusals that found the result queue full
+	// and were dropped instead of waiting (the healer times the step out).
+	refusedUnsent atomic.Uint64
+	refused       atomic.Uint64
 }
 
 var errRefused = errors.New("refused by healer")
@@ -348,8 +353,16 @@ func (l *Link) dispatch(sctx context.Context, env *healsv1.SignedEnvelope, resul
 	select {
 	case l.slots <- struct{}{}:
 	default:
-		l.cfg.Log.Warn("treatment refused: too many in flight", "patient", l.cfg.Patient, "max", MaxTreatments)
-		go deliver(busy(env))
+		// Refused inline: no goroutine per refusal, and never a wait. When the
+		// result queue is full the refusal is dropped and counted.
+		if n := l.refused.Add(1); n == 1 || n%100 == 0 {
+			l.cfg.Log.Warn("treatment refused: too many in flight", "patient", l.cfg.Patient, "max", MaxTreatments, "refused", n)
+		}
+		select {
+		case results <- busy(env):
+		default:
+			l.refusedUnsent.Add(1)
+		}
 		return
 	}
 	go func() {

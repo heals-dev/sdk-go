@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ type floodHealer struct {
 	healsv1.UnimplementedProbeLinkServer
 	n       int
 	hangUp  bool
+	deaf    bool // never reads the probe's results back
 	results chan *healsv1.TreatmentResult
 	once    sync.Once
 }
@@ -41,6 +43,10 @@ func (h *floodHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessa
 		}
 	}
 	if h.hangUp {
+		return nil
+	}
+	if h.deaf {
+		<-stream.Context().Done()
 		return nil
 	}
 	for {
@@ -169,5 +175,34 @@ func TestPlaintextOnlyToLoopback(t *testing.T) {
 	l := New(testConfig("192.0.2.1:7443"))
 	if err := l.session(context.Background()); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("session to a remote healer in plaintext: %v", err)
+	}
+}
+
+// A healer that floods requests and never reads the answers gets refusals
+// without a goroutine each: the goroutine count stays bounded.
+func TestAFloodOfRefusalsStartsNoGoroutines(t *testing.T) {
+	const n = 5000
+	h := &floodHealer{n: n, deaf: true, results: make(chan *healsv1.TreatmentResult, 1)}
+	addr := startFlood(t, h)
+	release := make(chan struct{})
+	defer close(release)
+	var now, peak atomic.Int32
+	cfg := testConfig(addr)
+	cfg.Treat = blocking(release, &now, &peak)
+	base := runtime.NumGoroutine()
+	l := runLink(t, cfg)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for l.refused.Load() < n-MaxTreatments {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d refused", l.refused.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if g := runtime.NumGoroutine(); g > base+MaxTreatments+40 {
+		t.Fatalf("%d goroutines after %d refusals (base %d)", g, n-MaxTreatments, base)
+	}
+	if l.running() != MaxTreatments {
+		t.Fatalf("running %d", l.running())
 	}
 }

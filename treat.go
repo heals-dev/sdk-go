@@ -125,31 +125,69 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 		res.UndoRef = ref
 		err := errors.New("forward_only")
 		if r.Rollback != nil {
-			err = safe(ctx, func(ctx context.Context) error { return r.Rollback(ctx, e.undo[ref].undo) })
+			// The undo is used up when its rollback starts, whatever the
+			// outcome: a rollback that fails or overruns can't run twice.
+			entry := e.undo[ref]
+			delete(e.undo, ref)
+			err = safe(ctx, func(ctx context.Context) error { return r.Rollback(ctx, entry.undo) })
 		}
 		if err != nil {
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		} else {
 			res.Outcome = healsv1.Outcome_OUTCOME_ROLLED_BACK
-			delete(e.undo, ref)
 		}
 	} else {
-		var undo any
+		// The undo ref is chosen up front: a remedy that overruns its deadline
+		// is reported FAILED with this ref, and if it still completes, its undo
+		// is kept under it so the healer can roll it back.
+		ref := newRef()
+		var (
+			lmu            sync.Mutex
+			finished, late bool
+			undo           any
+			ferr           error
+		)
+		remedy := s.GetRemedy()
 		err := safe(ctx, func(ctx context.Context) error {
-			var err error
-			undo, err = r.Apply(ctx, params)
+			u, err := r.Apply(ctx, params)
+			lmu.Lock()
+			defer lmu.Unlock()
+			finished, undo, ferr = true, u, err
+			if late && err == nil {
+				go e.keepLate(ref, remedy, u)
+			}
 			return err
 		})
-		if err != nil {
+		lmu.Lock()
+		if finished {
+			err = ferr
+		} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			late = true
+		}
+		u := undo
+		lmu.Unlock()
+		switch {
+		case late:
+			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_FAILED, ref
+			res.Detail = "overran deadline; if it still completes, undo_ref " + ref + " rolls it back"
+		case err != nil:
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
-		} else {
-			ref := newRef()
-			e.undo[ref] = undoEntry{remedy: s.GetRemedy(), undo: undo}
+		default:
+			e.undo[ref] = undoEntry{remedy: remedy, undo: u}
 			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_APPLIED, ref
 		}
 	}
 	res.DurationMs = uint32(time.Since(started).Milliseconds())
 	return res
+}
+
+// keepLate registers the undo of a remedy that completed after its deadline
+// (and was reported FAILED), so the healer can still roll it back.
+func (e *executor) keepLate(ref, remedy string, undo any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.undo[ref] = undoEntry{remedy: remedy, undo: undo}
+	e.log.Warn("remedy completed after its deadline; its undo is kept", "remedy", remedy, "undo_ref", ref)
 }
 
 // safe runs a remedy with its deadline; a panic or an overrun is an error,

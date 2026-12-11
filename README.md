@@ -55,10 +55,14 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   so a captured step can't be replayed after a restart), not replayed, a
   registered remedy, the kill switch off
   (`probe.SetKillSwitch`), within the rate limit (6 a minute), and the remedy's
-  own `Validate`. A remedy runs with a deadline (10 s); a panic or an overrun is
-  reported as a failure, never a crash of your service. Undo data stays here.
-  Steps run one at a time; at most 4 are in flight, and a step past that is
-  refused (`rate_limited`) without running.
+  own `Validate`. A remedy runs with a deadline (10 s) on its `ctx`, and must
+  honour it; a panic or an overrun is reported as a failure, never a crash of
+  your service. A remedy that overruns is reported `FAILED` with an undo ref:
+  if it still completes, its undo is kept under that ref, so the healer can
+  roll it back. Undo data stays here, and an undo is used up when its
+  rollback starts, so it never runs twice. Steps run one at a time; at most 4
+  are in flight, and a step past that is refused (`rate_limited`) at once,
+  without running and without a goroutine of its own.
 - **Text is made valid UTF-8** before it goes out (bad bytes become U+FFFD),
   and cut on a character boundary, so one bad string can't stop the link.
 - **Params arrive as JSON:** string keys, strings, booleans, numbers as `float64`.
