@@ -13,6 +13,7 @@ import (
 
 	"github.com/heals-dev/sdk-go/internal/admission"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+	link "github.com/heals-dev/sdk-go/internal/probelink"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -115,8 +116,9 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 		return rejected(env, step, admission.KillSwitch)
 	}
 	res := e.run(ctx, step, params)
-	e.log.Info("heals: treatment step", "treatment", step.GetTreatmentId(), "step", step.GetStepIndex(),
-		"action", step.GetAction(), "remedy", step.GetRemedy(), "outcome", res.GetOutcome())
+	// Ids and names in the step are the healer's: logged quoted and bounded.
+	e.log.Info("heals: treatment step", "treatment", link.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
+		"action", step.GetAction(), "remedy", link.LogString(step.GetRemedy()), "outcome", res.GetOutcome())
 	return res
 }
 
@@ -217,7 +219,7 @@ func (e *executor) keepLate(ref, remedy string, undo any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.keepUndo(ref, remedy, undo)
-	e.log.Warn("remedy completed after its deadline; its undo is kept", "remedy", remedy, "undo_ref", ref)
+	e.log.Warn("remedy completed after its deadline; its undo is kept", "remedy", link.LogString(remedy), "undo_ref", ref)
 }
 
 // keepUndo stores an undo under ref, first forgetting the oldest entries

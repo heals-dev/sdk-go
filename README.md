@@ -47,15 +47,18 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   connects only to a healer on loopback: a 127.0.0.0/8 or ::1 address, or a
   name whose every address is loopback (the probe then dials that address);
   `heals.New` refuses any other address. Connecting (TCP and TLS) and the
-  healer's Welcome each have a 10 s deadline, and a message from the healer
-  may be at most 4 MiB.
+  healer's Welcome each have a 10 s deadline, as does each send to the healer
+  (a healer that stops reading ends the session, and the probe reconnects
+  with backoff), and a message from the healer may be at most 4 MiB. Strings
+  from the healer are logged quoted and cut to 200 bytes.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their
   hex, so a step signed for one connection never runs on another, whoever
   answers as the healer.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect. A batch carries at most
-  1 MiB; a signal over 64 KiB encoded is dropped and counted.
+  1 MiB; a signal over 64 KiB encoded is dropped and counted when it is
+  reported, so it is never buffered.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384), this
   patient, not expired (expired more than 30 s ago, issued more than 30 s in

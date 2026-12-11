@@ -743,3 +743,72 @@ func TestAValidateThatHangsOrPanicsDoesNotHoldTheExecutor(t *testing.T) {
 		}
 	}
 }
+
+// Params with a map entry that has no value, or a value with no kind, decode
+// as nil: the step runs (or is refused by Validate), never a panic.
+func TestParamsWithoutValuesDecodeAsNil(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	remedies := map[string]Remedy{"take": {Name: "take", Description: "x", Reversibility: ForwardOnly,
+		Apply: func(_ context.Context, params map[string]any) (any, error) { got = params; return nil, nil }}}
+	e := newExecutor(Config{Patient: "checkout", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+		s.Remedy = "take"
+		s.Params = &structpb.Struct{Fields: map[string]*structpb.Value{
+			"none":  nil,
+			"empty": {},
+			"list":  structpb.NewListValue(&structpb.ListValue{Values: []*structpb.Value{nil, {}}}),
+			"inner": structpb.NewStructValue(&structpb.Struct{Fields: map[string]*structpb.Value{"none": nil}}),
+		}}
+	}).GetTreatment().GetEnvelope()
+	if r := e.handle(context.Background(), "checkout", "s", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("step: %v", r)
+	}
+	if v, ok := got["none"]; !ok || v != nil {
+		t.Errorf("none: %v", got)
+	}
+	if v, ok := got["empty"]; !ok || v != nil {
+		t.Errorf("empty: %v", got)
+	}
+	if l, _ := got["list"].([]any); len(l) != 2 || l[0] != nil || l[1] != nil {
+		t.Errorf("list: %v", got["list"])
+	}
+	if m, _ := got["inner"].(map[string]any); len(m) != 1 || m["none"] != nil {
+		t.Errorf("inner: %v", got["inner"])
+	}
+}
+
+// The kill switch is set on the one executor a probe has: set before Start
+// it is carried in, and a second Start or a reconnect never resets it.
+func TestTheKillSwitchSurvivesStartAndReconnect(t *testing.T) {
+	h, addr, stop := startHealer(t, "", true)
+	key := newKey(t)
+	p, err := New(Config{Patient: "checkout", Healer: addr, HealerKeys: []string{key.file},
+		FlushEvery: 20 * time.Millisecond, MinBackoff: 20 * time.Millisecond, MaxBackoff: 200 * time.Millisecond,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Remedy(Remedy{Name: "bump", Description: "x", Reversibility: ForwardOnly,
+		Apply: func(context.Context, map[string]any) (any, error) { return nil, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	p.SetKillSwitch(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	p.Start(ctx)
+	p.Start(ctx)
+	recv(t, h.hello)
+	stop()
+	h2, _, _ := startHealer(t, addr, true)
+	recv(t, h2.hello)
+	waitFor(t, func() bool { return p.Status().State == "ready" })
+	h2.out <- key.treatment(t, h2.bind(nil))
+	if r := recv(t, h2.results); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH {
+		t.Fatalf("after a reconnect: %v, want kill_switch", r)
+	}
+}
