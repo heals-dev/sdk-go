@@ -641,3 +641,105 @@ func TestTheKillSwitchIsReadAgainBeforeTheRemedyRuns(t *testing.T) {
 	}
 	<-done
 }
+
+// Undo values are bounded by count and age: the oldest is forgotten first,
+// and its rollback is refused as invalid_params, without running.
+func TestUndoValuesAreBoundedByCountAndAge(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rolledBack []any
+	n := 0
+	remedies := map[string]Remedy{"bump": {Name: "bump", Description: "x", Reversibility: Reversible,
+		Apply:    func(context.Context, map[string]any) (any, error) { n++; return n, nil },
+		Rollback: func(_ context.Context, undo any) error { rolledBack = append(rolledBack, undo); return nil }}}
+	e := newExecutor(Config{Patient: "checkout", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	e.maxUndo = 2
+	clock := time.Now()
+	e.now = func() time.Time { return clock }
+	at := func(s *healsv1.TreatmentStep) {
+		s.IssuedAt, s.ExpiresAt = timestamppb.New(clock), timestamppb.New(clock.Add(time.Minute))
+	}
+	var refs []string
+	for range 3 {
+		r := e.handle(context.Background(), "checkout", "s", key.treatment(t, at).GetTreatment().GetEnvelope())
+		if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+			t.Fatalf("apply: %v", r)
+		}
+		refs = append(refs, r.GetUndoRef())
+	}
+	if len(e.undo) != 2 {
+		t.Fatalf("undo entries: %d, want 2", len(e.undo))
+	}
+	rollback := func(ref string) *healsv1.TreatmentResult {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			at(s)
+			s.Action, s.UndoRef = healsv1.Action_ACTION_ROLLBACK, ref
+		}).GetTreatment().GetEnvelope()
+		return e.handle(context.Background(), "checkout", "s", env)
+	}
+	if r := rollback(refs[0]); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS {
+		t.Fatalf("rollback of the forgotten oldest: %v", r)
+	}
+	if r := rollback(refs[2]); r.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK {
+		t.Fatalf("rollback of the newest: %v", r)
+	}
+
+	// Past undoTTL the rest is forgotten too (the rate window has moved on).
+	clock = clock.Add(undoTTL)
+	if r := rollback(refs[1]); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS {
+		t.Fatalf("rollback after undoTTL: %v", r)
+	}
+	if len(e.undo) != 0 || len(rolledBack) != 1 || rolledBack[0] != 3 {
+		t.Fatalf("undo entries %d, rollbacks %v", len(e.undo), rolledBack)
+	}
+}
+
+// A remedy's Validate runs within the deadline: one that hangs or panics
+// refuses its step and never holds the executor for later steps.
+func TestAValidateThatHangsOrPanicsDoesNotHoldTheExecutor(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hung := make(chan struct{})
+	defer close(hung)
+	remedies := map[string]Remedy{
+		"hangs": {Name: "hangs", Description: "x", Reversibility: ForwardOnly,
+			Validate: func(map[string]any) error { <-hung; return nil },
+			Apply:    func(context.Context, map[string]any) (any, error) { return nil, nil }},
+		"panics": {Name: "panics", Description: "x", Reversibility: ForwardOnly,
+			Validate: func(map[string]any) error { panic("bad params") },
+			Apply:    func(context.Context, map[string]any) (any, error) { return nil, nil }},
+		"ok": {Name: "ok", Description: "x", Reversibility: ForwardOnly,
+			Apply: func(context.Context, map[string]any) (any, error) { return nil, nil }},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: 100 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	env := func(remedy string) *healsv1.SignedEnvelope {
+		return key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = remedy }).GetTreatment().GetEnvelope()
+	}
+	results := make(chan *healsv1.TreatmentResult, 3)
+	go func() {
+		for _, remedy := range []string{"hangs", "panics", "ok"} {
+			results <- e.handle(context.Background(), "checkout", "s", env(remedy))
+		}
+	}()
+	want := []healsv1.RejectReason{
+		healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS,
+		healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS,
+		healsv1.RejectReason_REJECT_REASON_UNSPECIFIED,
+	}
+	for i, w := range want {
+		select {
+		case r := <-results:
+			if r.GetRejectReason() != w {
+				t.Fatalf("step %d: %v, want %v", i, r, w)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("step %d: the executor is held by a validate", i)
+		}
+	}
+}

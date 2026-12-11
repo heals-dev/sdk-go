@@ -16,6 +16,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Undo values are bounded: at most maxUndo are kept, each for at most
+// undoTTL. Past either bound the oldest is forgotten, and a rollback of a
+// forgotten ref is refused (invalid_params, as for any unknown undo_ref).
+const (
+	maxUndo = 1000
+	// The healer rolls back within its settle window, minutes after the apply.
+	undoTTL = 24 * time.Hour
+)
+
 // executor admits and runs treatment steps, one at a time.
 type executor struct {
 	keys     map[string]admission.Key
@@ -38,11 +47,15 @@ type executor struct {
 	started time.Time
 	recent  []time.Time
 	undo    map[string]undoEntry
+	undoSeq uint64 // insertion order of undo entries: the lowest is the oldest
+	maxUndo int    // maxUndo; a field so tests can lower it
 }
 
 type undoEntry struct {
 	remedy string
 	undo   any
+	at     time.Time
+	seq    uint64
 }
 
 func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]Remedy) *executor {
@@ -50,6 +63,7 @@ func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]
 		keys: keys, remedies: remedies, patient: cfg.Patient, perMin: cfg.MaxTreatmentsPerMinute,
 		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now,
 		nonces: map[string]time.Time{}, started: time.Now(), undo: map[string]undoEntry{},
+		maxUndo: maxUndo,
 	}
 	e.kill.Store(cfg.KillSwitch)
 	if e.perMin <= 0 {
@@ -110,10 +124,15 @@ func (e *executor) validate(s *healsv1.TreatmentStep, params map[string]any) err
 	r := e.remedies[s.GetRemedy()]
 	switch s.GetAction() {
 	case healsv1.Action_ACTION_APPLY:
-		if r.Validate != nil {
-			return r.Validate(params)
+		if r.Validate == nil {
+			return nil
 		}
-		return nil
+		// Within the deadline, like the remedy: a validate that hangs or
+		// panics fails the step instead of holding the executor (and every
+		// later step) or taking the service down.
+		ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
+		defer cancel()
+		return safe(ctx, func(context.Context) error { return r.Validate(params) })
 	case healsv1.Action_ACTION_ROLLBACK:
 		u, ok := e.undo[s.GetUndoRef()]
 		if !ok || u.remedy != s.GetRemedy() {
@@ -184,7 +203,7 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 		case err != nil:
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		default:
-			e.undo[ref] = undoEntry{remedy: remedy, undo: u}
+			e.keepUndo(ref, remedy, u)
 			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_APPLIED, ref
 		}
 	}
@@ -197,8 +216,24 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 func (e *executor) keepLate(ref, remedy string, undo any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.undo[ref] = undoEntry{remedy: remedy, undo: undo}
+	e.keepUndo(ref, remedy, undo)
 	e.log.Warn("remedy completed after its deadline; its undo is kept", "remedy", remedy, "undo_ref", ref)
+}
+
+// keepUndo stores an undo under ref, first forgetting the oldest entries
+// past maxUndo. Called with e.mu held.
+func (e *executor) keepUndo(ref, remedy string, undo any) {
+	for len(e.undo) >= e.maxUndo {
+		oldest, seq := "", uint64(0)
+		for r, u := range e.undo {
+			if oldest == "" || u.seq < seq {
+				oldest, seq = r, u.seq
+			}
+		}
+		delete(e.undo, oldest)
+	}
+	e.undoSeq++
+	e.undo[ref] = undoEntry{remedy: remedy, undo: undo, at: e.now(), seq: e.undoSeq}
 }
 
 // safe runs a remedy with its deadline; a panic or an overrun is an error,
@@ -245,6 +280,11 @@ func (e *executor) prune(now time.Time) {
 		}
 	}
 	e.recent = kept
+	for r, u := range e.undo {
+		if now.Sub(u.at) >= undoTTL {
+			delete(e.undo, r)
+		}
+	}
 }
 
 func newRef() string {
