@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heals-dev/sdk-go/internal/admission"
@@ -25,8 +26,12 @@ type executor struct {
 	log      *slog.Logger
 	now      func() time.Time
 
+	// kill is the local kill switch: atomic, so turning it on never waits
+	// for a running step. handle reads it at admission and again right
+	// before the remedy (or rollback) runs.
+	kill atomic.Bool
+
 	mu     sync.Mutex
-	kill   bool
 	nonces map[string]time.Time
 	// started is when nonces was created: steps issued before it are
 	// refused, so a restart (an empty store) can't readmit a step that ran.
@@ -43,9 +48,10 @@ type undoEntry struct {
 func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]Remedy) *executor {
 	e := &executor{
 		keys: keys, remedies: remedies, patient: cfg.Patient, perMin: cfg.MaxTreatmentsPerMinute,
-		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now, kill: cfg.KillSwitch,
+		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now,
 		nonces: map[string]time.Time{}, started: time.Now(), undo: map[string]undoEntry{},
 	}
+	e.kill.Store(cfg.KillSwitch)
 	if e.perMin <= 0 {
 		e.perMin = 6
 	}
@@ -55,11 +61,7 @@ func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]
 	return e
 }
 
-func (e *executor) setKillSwitch(on bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.kill = on
-}
+func (e *executor) setKillSwitch(on bool) { e.kill.Store(on) }
 
 // handle admits and runs one step that arrived on the link session `session`
 // (a step issued for any other session is a replay); it always returns a
@@ -79,7 +81,7 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 		SessionID:      session,
 		SeenNonce:      func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
 		Registered:     func(name string) bool { _, ok := e.remedies[name]; return ok },
-		KillSwitch:     e.kill,
+		KillSwitch:     e.kill.Load(),
 		WithinLimits:   func(*healsv1.TreatmentStep) bool { return len(e.recent) < e.perMin },
 		Validate: func(s *healsv1.TreatmentStep) error {
 			params = s.GetParams().AsMap()
@@ -92,6 +94,12 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	}
 	e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
 	e.recent = append(e.recent, now)
+	// Validation may have taken a while: the switch is read again right
+	// before the remedy (or rollback) runs.
+	if e.kill.Load() {
+		e.log.Warn("heals: treatment refused", "reason", admission.KillSwitch)
+		return rejected(env, step, admission.KillSwitch)
+	}
 	res := e.run(ctx, step, params)
 	e.log.Info("heals: treatment step", "treatment", step.GetTreatmentId(), "step", step.GetStepIndex(),
 		"action", step.GetAction(), "remedy", step.GetRemedy(), "outcome", res.GetOutcome())

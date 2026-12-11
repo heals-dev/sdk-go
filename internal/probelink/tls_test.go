@@ -121,10 +121,11 @@ func (h *tlsHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage
 			h.states <- info.State
 		}
 	}
-	if _, err := stream.Recv(); err != nil {
+	msg, err := stream.Recv()
+	if err != nil {
 		return nil
 	}
-	w := &healsv1.Welcome{SessionId: "tls", MaxBatchSize: 10, HeartbeatSeconds: 60}
+	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "tls"), MaxBatchSize: 10, HeartbeatSeconds: 60}
 	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
 	<-stream.Context().Done()
 	return nil

@@ -708,8 +708,12 @@ type Hello struct {
 	Remedies        []*RemedyDescriptor    `protobuf:"bytes,5,rep,name=remedies,proto3" json:"remedies,omitempty"`
 	Vitals          []string               `protobuf:"bytes,6,rep,name=vitals,proto3" json:"vitals,omitempty"`
 	Queries         []string               `protobuf:"bytes,7,rep,name=queries,proto3" json:"queries,omitempty"` // read-only queries this probe answers
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// 16 fresh random bytes for each connection. The healer's Welcome.session_id
+	// must start with their lowercase hex and a ".", so a session id (and every
+	// step signed for it) belongs to this one connection, whoever answers.
+	ProbeNonce    []byte `protobuf:"bytes,8,opt,name=probe_nonce,json=probeNonce,proto3" json:"probe_nonce,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -791,9 +795,16 @@ func (x *Hello) GetQueries() []string {
 	return nil
 }
 
+func (x *Hello) GetProbeNonce() []byte {
+	if x != nil {
+		return x.ProbeNonce
+	}
+	return nil
+}
+
 type Welcome struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
-	SessionId        string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SessionId        string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // hex(Hello.probe_nonce) + "." + hex(16 random bytes)
 	ServerTime       *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=server_time,json=serverTime,proto3" json:"server_time,omitempty"`
 	MaxBatchSize     uint32                 `protobuf:"varint,3,opt,name=max_batch_size,json=maxBatchSize,proto3" json:"max_batch_size,omitempty"`
 	HeartbeatSeconds uint32                 `protobuf:"varint,4,opt,name=heartbeat_seconds,json=heartbeatSeconds,proto3" json:"heartbeat_seconds,omitempty"`
@@ -1787,7 +1798,7 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\theartbeat\x18\x04 \x01(\v2\x13.heals.v1.HeartbeatH\x00R\theartbeat\x12-\n" +
 	"\arefusal\x18\x05 \x01(\v2\x11.heals.v1.RefusalH\x00R\arefusal\x121\n" +
 	"\tbatch_ack\x18\x06 \x01(\v2\x12.heals.v1.BatchAckH\x00R\bbatchAckB\x06\n" +
-	"\x04body\"\xfa\x01\n" +
+	"\x04body\"\x9b\x02\n" +
 	"\x05Hello\x12\x18\n" +
 	"\apatient\x18\x01 \x01(\tR\apatient\x12\x1d\n" +
 	"\n" +
@@ -1796,7 +1807,9 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\x10protocol_version\x18\x04 \x01(\tR\x0fprotocolVersion\x126\n" +
 	"\bremedies\x18\x05 \x03(\v2\x1a.heals.v1.RemedyDescriptorR\bremedies\x12\x16\n" +
 	"\x06vitals\x18\x06 \x03(\tR\x06vitals\x12\x18\n" +
-	"\aqueries\x18\a \x03(\tR\aqueries\"\xe3\x01\n" +
+	"\aqueries\x18\a \x03(\tR\aqueries\x12\x1f\n" +
+	"\vprobe_nonce\x18\b \x01(\fR\n" +
+	"probeNonce\"\xe3\x01\n" +
 	"\aWelcome\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12;\n" +

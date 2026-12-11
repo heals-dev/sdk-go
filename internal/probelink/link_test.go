@@ -34,7 +34,7 @@ func (f *fakeHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessag
 			_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Refusal{Refusal: &healsv1.Refusal{Reason: "nope"}}})
 			return nil
 		}
-		w := &healsv1.Welcome{SessionId: "s-1", MaxBatchSize: 2, HeartbeatSeconds: 1}
+		w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-1"), MaxBatchSize: 2, HeartbeatSeconds: 1}
 		if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}); err != nil {
 			return err
 		}
@@ -111,7 +111,7 @@ func TestHelloWelcomeBatchesAndHeartbeats(t *testing.T) {
 		t.Errorf("hello: %+v", h)
 	}
 	waitStatus(t, l, "ready")
-	if l.Stats().Session != "s-1" {
+	if l.Stats().Session != sessionFor(h, "s-1") {
 		t.Errorf("session: %q", l.Stats().Session)
 	}
 

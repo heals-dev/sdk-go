@@ -3,6 +3,7 @@ package probelink
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ func (h *treatHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessa
 		}
 		if hello := msg.GetHello(); hello != nil {
 			h.hello <- hello
-			w := &healsv1.Welcome{SessionId: "s-t", MaxBatchSize: 10, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
+			w := &healsv1.Welcome{SessionId: sessionFor(hello, "s-t"), MaxBatchSize: 10, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
 			_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
 			req := &healsv1.TreatmentRequest{Envelope: &healsv1.SignedEnvelope{KeyId: "k"}}
 			_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Treatment{Treatment: req}})
@@ -66,7 +67,7 @@ func TestTreatmentsRunAndResultsGoBack(t *testing.T) {
 	select {
 	case r := <-h.result:
 		// The executor learns the session the step arrived on (Welcome's).
-		if r.GetTreatmentId() != "checkout/s-t/k" || r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		if !strings.HasPrefix(r.GetTreatmentId(), "checkout/") || !strings.HasSuffix(r.GetTreatmentId(), ".s-t/k") || r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
 			t.Fatalf("result: %v", r)
 		}
 	case <-time.After(5 * time.Second):

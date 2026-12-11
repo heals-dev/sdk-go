@@ -29,7 +29,7 @@ func (h *ackHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage
 			return nil
 		}
 		if msg.GetHello() != nil {
-			w := &healsv1.Welcome{SessionId: "s-a", MaxBatchSize: 1, HeartbeatSeconds: 1, ProtocolVersion: "1.2"}
+			w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-a"), MaxBatchSize: 1, HeartbeatSeconds: 1, ProtocolVersion: "1.2"}
 			if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}); err != nil {
 				return err
 			}

@@ -28,10 +28,11 @@ type floodHealer struct {
 }
 
 func (h *floodHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
-	if _, err := stream.Recv(); err != nil {
+	msg, err := stream.Recv()
+	if err != nil {
 		return nil
 	}
-	w := &healsv1.Welcome{SessionId: "s-flood", MaxBatchSize: 10, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
+	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-flood"), MaxBatchSize: 10, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
 	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
 	first := false
 	h.once.Do(func() { first = true })

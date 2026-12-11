@@ -44,10 +44,18 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   chain to your CA, match the host name, and carry the URI SAN
   `spiffe://heals.dev/healer` (`heals.VerifyHealer` names another), so no
   other certificate from the same CA can pose as the healer. Without TLS the probe
-  connects only to a healer on loopback (127.0.0.0/8, ::1, localhost);
-  `heals.New` refuses any other address.
+  connects only to a healer on loopback: a 127.0.0.0/8 or ::1 address, or a
+  name whose every address is loopback (the probe then dials that address);
+  `heals.New` refuses any other address. Connecting (TCP and TLS) and the
+  healer's Welcome each have a 10 s deadline, and a message from the healer
+  may be at most 4 MiB.
+- **The session is this connection's.** Each Hello carries 16 fresh random
+  bytes; the probe drops a Welcome whose session id doesn't start with their
+  hex, so a step signed for one connection never runs on another, whoever
+  answers as the healer.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
-  acknowledges them, and sent again after a reconnect.
+  acknowledges them, and sent again after a reconnect. A batch carries at most
+  1 MiB; a signal over 64 KiB encoded is dropped and counted.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384), this
   patient, not expired (expired more than 30 s ago, issued more than 30 s in
@@ -55,7 +63,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   started), issued for this link's session and not replayed (every step names
   the session it was issued for; a restart or reconnect starts a new one, so a
   captured step can't run again), a registered remedy, the kill switch off
-  (`probe.SetKillSwitch`), within the rate limit (6 a minute), and the remedy's
+  (`probe.SetKillSwitch`, which never waits for a running step; it is read
+  again right before the remedy runs), within the rate limit (6 a minute), and the remedy's
   own `Validate`. A remedy runs with a deadline (10 s) on its `ctx`, and must
   honour it; a panic or an overrun is reported as a failure, never a crash of
   your service. A remedy that overruns is reported `FAILED` with an undo ref:

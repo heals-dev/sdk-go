@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,6 +38,17 @@ type fakeHealer struct {
 	batches chan *healsv1.SignalBatch
 	results chan *healsv1.TreatmentResult
 	out     chan *healsv1.HealerMessage
+	session atomic.Value // the session id of the last Welcome
+}
+
+// bind signs a step for the session this fake healer opened last.
+func (h *fakeHealer) bind(mod func(*healsv1.TreatmentStep)) func(*healsv1.TreatmentStep) {
+	return func(s *healsv1.TreatmentStep) {
+		s.SessionId, _ = h.session.Load().(string)
+		if mod != nil {
+			mod(s)
+		}
+	}
 }
 
 func (h *fakeHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
@@ -59,7 +71,9 @@ func (h *fakeHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessag
 		switch {
 		case msg.GetHello() != nil:
 			h.hello <- msg.GetHello()
-			w := &healsv1.Welcome{SessionId: "s", MaxBatchSize: 50, HeartbeatSeconds: 60, ProtocolVersion: "1.3"}
+			sid := hex.EncodeToString(msg.GetHello().GetProbeNonce()) + ".s"
+			h.session.Store(sid)
+			w := &healsv1.Welcome{SessionId: sid, MaxBatchSize: 50, HeartbeatSeconds: 60, ProtocolVersion: "1.3"}
 			h.out <- &healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}
 		case msg.GetSignals() != nil:
 			b := msg.GetSignals()
@@ -266,14 +280,14 @@ func TestSignedTreatmentRunsAndIsUndone(t *testing.T) {
 	recv(t, h.hello)
 	waitFor(t, func() bool { return p.Status().State == "ready" })
 
-	h.out <- key.treatment(t, nil)
+	h.out <- key.treatment(t, h.bind(nil))
 	r := recv(t, h.results)
 	if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || len(r.GetUndoRef()) != 32 || c.get() != 2 {
 		t.Fatalf("apply: %v, count %d", r, c.get())
 	}
-	h.out <- key.treatment(t, func(s *healsv1.TreatmentStep) {
+	h.out <- key.treatment(t, h.bind(func(s *healsv1.TreatmentStep) {
 		s.Action, s.UndoRef, s.StepIndex, s.Params = healsv1.Action_ACTION_ROLLBACK, r.GetUndoRef(), 1000, nil
-	})
+	}))
 	if u := recv(t, h.results); u.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK || c.get() != 0 {
 		t.Fatalf("undo: %v, count %d", u, c.get())
 	}
@@ -294,12 +308,12 @@ func TestRefusals(t *testing.T) {
 			t.Fatalf("want %v, got %v", reason, r)
 		}
 	}
-	want(other.treatment(t, nil), healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE)
-	want(key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = "drop_tables" }), healsv1.RejectReason_REJECT_REASON_UNKNOWN_REMEDY)
-	want(key.treatment(t, func(s *healsv1.TreatmentStep) { s.Patient = "payments" }), healsv1.RejectReason_REJECT_REASON_PATIENT_MISMATCH)
-	want(key.treatment(t, func(s *healsv1.TreatmentStep) { s.Params, _ = structpb.NewStruct(map[string]any{"by": "two"}) }), healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS)
+	want(other.treatment(t, h.bind(nil)), healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE)
+	want(key.treatment(t, h.bind(func(s *healsv1.TreatmentStep) { s.Remedy = "drop_tables" })), healsv1.RejectReason_REJECT_REASON_UNKNOWN_REMEDY)
+	want(key.treatment(t, h.bind(func(s *healsv1.TreatmentStep) { s.Patient = "payments" })), healsv1.RejectReason_REJECT_REASON_PATIENT_MISMATCH)
+	want(key.treatment(t, h.bind(func(s *healsv1.TreatmentStep) { s.Params, _ = structpb.NewStruct(map[string]any{"by": "two"}) })), healsv1.RejectReason_REJECT_REASON_INVALID_PARAMS)
 	p.SetKillSwitch(true)
-	want(key.treatment(t, nil), healsv1.RejectReason_REJECT_REASON_KILL_SWITCH)
+	want(key.treatment(t, h.bind(nil)), healsv1.RejectReason_REJECT_REASON_KILL_SWITCH)
 	p.SetKillSwitch(false)
 	if c.get() != 0 {
 		t.Fatalf("nothing should have run; count %d", c.get())
@@ -313,7 +327,7 @@ func TestWithoutPinnedKeysNothingRuns(t *testing.T) {
 	p := probe(t, addr, nil, c)
 	recv(t, h.hello)
 	waitFor(t, func() bool { return p.Status().State == "ready" })
-	h.out <- key.treatment(t, nil)
+	h.out <- key.treatment(t, h.bind(nil))
 	if r := recv(t, h.results); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE || c.get() != 0 {
 		t.Fatalf("got %v", r)
 	}
@@ -590,4 +604,40 @@ func TestStepsAreBoundToTheirSession(t *testing.T) {
 	if runs != 1 {
 		t.Fatalf("runs: %d", runs)
 	}
+}
+
+func TestTheKillSwitchIsReadAgainBeforeTheRemedyRuns(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e *executor
+	ran := false
+	remedies := map[string]Remedy{
+		"flip": {Name: "flip", Description: "x", Reversibility: ForwardOnly,
+			Validate: func(map[string]any) error { e.setKillSwitch(true); return nil },
+			Apply:    func(context.Context, map[string]any) (any, error) { ran = true; return nil, nil }},
+		"slow": {Name: "slow", Description: "x", Reversibility: ForwardOnly,
+			Apply: func(ctx context.Context, _ map[string]any) (any, error) { <-ctx.Done(); return nil, nil }},
+	}
+	e = newExecutor(Config{Patient: "checkout", RemedyTimeout: 200 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	env := func(remedy string) *healsv1.SignedEnvelope {
+		return key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = remedy }).GetTreatment().GetEnvelope()
+	}
+	if r := e.handle(context.Background(), "checkout", "s", env("flip")); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH || ran {
+		t.Fatalf("flip: %v, ran %v", r, ran)
+	}
+
+	// Turning the switch on never waits for a running step.
+	e.setKillSwitch(false)
+	done := make(chan struct{})
+	go func() { e.handle(context.Background(), "checkout", "s", env("slow")); close(done) }()
+	time.Sleep(30 * time.Millisecond)
+	start := time.Now()
+	e.setKillSwitch(true)
+	if d := time.Since(start); d > 10*time.Millisecond {
+		t.Fatalf("setKillSwitch waited %s for the running step", d)
+	}
+	<-done
 }

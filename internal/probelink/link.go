@@ -20,12 +20,15 @@ package probelink
 
 import (
 	"context"
+	crand "crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +37,7 @@ import (
 
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -42,6 +46,18 @@ import (
 
 // ProtocolVersion is the probe protocol version this link speaks.
 const ProtocolVersion = "1.3"
+
+// Bounds of one connection: connecting (TCP and TLS) and waiting for the
+// Welcome each have a deadline; a signal over MaxSignalBytes once encoded is
+// dropped and counted; a batch carries at most MaxBatchBytes; a message from
+// the healer may be at most MaxRecvBytes.
+const (
+	ConnectTimeout = 10 * time.Second
+	WelcomeTimeout = 10 * time.Second
+	MaxSignalBytes = 64 << 10
+	MaxBatchBytes  = 1 << 20
+	MaxRecvBytes   = 4 << 20
+)
 
 // MaxTreatments is how many treatment steps may be in flight (the executor
 // runs them one at a time). A request past
@@ -62,6 +78,11 @@ type Config struct {
 	MaxPending   int           // unacknowledged batches kept; default 64
 	TLS          *tls.Config   // mutual TLS (see ClientTLS); nil means plaintext, loopback only
 	Log          *slog.Logger
+
+	// Lookup resolves a plaintext healer's host name (default: the system
+	// resolver). Every address it gives must be loopback, and the link dials
+	// that address, not the name.
+	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	// Remedies are announced in Hello; Treat admits and runs a signed step
 	// for this link's patient (package treat). Without Treat, every
@@ -98,19 +119,49 @@ type Link struct {
 var errRefused = errors.New("refused by healer")
 
 // CheckPlaintext refuses a plaintext link (no TLS) to a healer that is not
-// on loopback: 127.0.0.0/8, ::1 or localhost.
+// on loopback: a 127.0.0.0/8 or ::1 address, or a name whose every address
+// is one of those (see PlaintextTarget).
 func CheckPlaintext(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
+	_, err := PlaintextTarget(context.Background(), addr, nil)
+	return err
+}
+
+// PlaintextTarget is the address to dial for a plaintext healer: a loopback
+// IP as given, or the loopback address a name resolves to (every address it
+// resolves to must be loopback). Anything else needs TLS.
+func PlaintextTarget(ctx context.Context, addr string, lookup func(context.Context, string) ([]netip.Addr, error)) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		host = addr
+		return "", fmt.Errorf("plaintext healer %q: %w", addr, err)
 	}
-	if host == "localhost" {
-		return nil
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !ip.IsLoopback() {
+			return "", fmt.Errorf("plaintext is allowed only to a loopback healer, not %q: use TLS", addr)
+		}
+		return addr, nil
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return nil
+	if lookup == nil {
+		lookup = func(ctx context.Context, h string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", h)
+		}
 	}
-	return fmt.Errorf("plaintext is allowed only to a loopback healer, not %q: use TLS", addr)
+	ips, err := lookup(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return "", fmt.Errorf("plaintext is allowed only to a loopback healer: %q doesn't resolve (%v): use TLS", host, err)
+	}
+	for _, ip := range ips {
+		if !ip.Unmap().IsLoopback() {
+			return "", fmt.Errorf("plaintext is allowed only to a loopback healer: %q resolves to %s: use TLS", host, ip)
+		}
+	}
+	return net.JoinHostPort(ips[0].Unmap().String(), port), nil
+}
+
+// OwnSession reports whether a Welcome's session id belongs to the
+// connection whose Hello carried nonce: it starts with the nonce's lowercase
+// hex and a ".". A step signed for any other session is never admitted here.
+func OwnSession(session string, nonce []byte) bool {
+	return len(nonce) == 16 && strings.HasPrefix(session, hex.EncodeToString(nonce)+".")
 }
 
 // New returns a link; call Run to connect.
@@ -191,15 +242,21 @@ func (l *Link) Run(ctx context.Context) {
 
 func (l *Link) session(ctx context.Context) error {
 	l.setStatus("connecting", "")
+	addr := l.cfg.Addr
 	creds := insecure.NewCredentials()
 	if l.cfg.TLS == nil {
-		if err := CheckPlaintext(l.cfg.Addr); err != nil {
+		target, err := PlaintextTarget(ctx, l.cfg.Addr, l.cfg.Lookup)
+		if err != nil {
 			return err
 		}
+		addr = target
 	} else {
 		creds = credentials.NewTLS(l.cfg.TLS)
 	}
-	conn, err := grpc.NewClient(l.cfg.Addr, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.DefaultConfig, MinConnectTimeout: ConnectTimeout}),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxRecvBytes)))
 	if err != nil {
 		return err
 	}
@@ -207,17 +264,27 @@ func (l *Link) session(ctx context.Context) error {
 
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// No Welcome in time (connect, TLS and the healer's answer): the session
+	// ends and the link reconnects.
+	deadline := time.AfterFunc(WelcomeTimeout, cancel)
 	stream, err := healsv1.NewProbeLinkClient(conn).Connect(sctx)
 	if err != nil {
 		return err
 	}
 
-	hello := &healsv1.Hello{Patient: l.cfg.Patient, ProbeKind: l.cfg.ProbeKind, ProbeVersion: l.cfg.ProbeVersion, ProtocolVersion: ProtocolVersion, Remedies: l.cfg.Remedies}
+	nonce := make([]byte, 16)
+	if _, err := crand.Read(nonce); err != nil {
+		return err
+	}
+	hello := &healsv1.Hello{Patient: l.cfg.Patient, ProbeKind: l.cfg.ProbeKind, ProbeVersion: l.cfg.ProbeVersion, ProtocolVersion: ProtocolVersion, Remedies: l.cfg.Remedies, ProbeNonce: nonce}
 	if err := stream.Send(&healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Hello{Hello: hello}}); err != nil {
 		return err
 	}
 
 	first, err := stream.Recv()
+	if !deadline.Stop() && err == nil {
+		err = fmt.Errorf("no Welcome within %s", WelcomeTimeout)
+	}
 	if err != nil {
 		return err
 	}
@@ -230,6 +297,9 @@ func (l *Link) session(ctx context.Context) error {
 		return fmt.Errorf("expected Welcome, got %T", first.GetBody())
 	}
 	session := w.GetSessionId()
+	if !OwnSession(session, nonce) {
+		return fmt.Errorf("welcome session %q is not for this connection", session)
+	}
 	l.setStatus("ready", session)
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
@@ -318,12 +388,26 @@ func (l *Link) flush(stream grpc.BidiStreamingClient[healsv1.ProbeMessage, heals
 	}
 }
 
+// take removes the next batch from the buffer: at most n signals and
+// MaxBatchBytes encoded. A signal over MaxSignalBytes is dropped and counted.
 func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	n = min(n, len(l.buf))
-	batch := append([]*healsv1.Signal(nil), l.buf[:n]...)
-	l.buf = l.buf[n:]
+	var batch []*healsv1.Signal
+	size, i := 0, 0
+	for ; i < len(l.buf) && len(batch) < n; i++ {
+		sz := proto.Size(l.buf[i])
+		if sz > MaxSignalBytes {
+			l.dropped++
+			continue
+		}
+		if len(batch) > 0 && size+sz > MaxBatchBytes {
+			break
+		}
+		batch = append(batch, l.buf[i])
+		size += sz
+	}
+	l.buf = l.buf[i:]
 	dropped := l.dropped
 	l.dropped = 0
 	return batch, dropped
