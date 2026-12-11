@@ -69,8 +69,9 @@ type Context struct {
 	Patient           string
 	Now               time.Time
 	// StoreStartedAt is when the probe's nonce store was created. A step
-	// issued before it (less Skew) is expired: the store can't know whether
-	// it already ran. Every probe sets it; the zero time sets no bound.
+	// issued before it is expired: the store can't know whether it already
+	// ran. No skew applies, so a restart soon after a step was issued can't
+	// readmit it. Every probe sets it; the zero time sets no bound.
 	StoreStartedAt time.Time
 	SeenNonce      func(nonce []byte) bool
 	Registered     func(remedy string) bool
@@ -148,7 +149,7 @@ func fresh(step *healsv1.TreatmentStep, now, storeStarted time.Time) bool {
 	return !now.After(expires.Add(Skew)) &&
 		!issued.After(now.Add(Skew)) &&
 		expires.Sub(issued) <= MaxLifetime &&
-		!issued.Before(storeStarted.Add(-Skew))
+		!issued.Before(storeStarted)
 }
 
 // Wire is the protocol enum for a reason.
