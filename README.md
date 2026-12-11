@@ -1,3 +1,5 @@
+<img src="assets/go-logo.svg" alt="Go" width="104" height="39">
+
 # heals Go SDK
 
 The heals probe for Go services. Register the remedies your service allows,
@@ -37,7 +39,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 ```
 
 - **Dials out.** The service opens no port. Mutual TLS with the heals profile
-  (TLS 1.3, hybrid post-quantum key exchange first).
+  (TLS 1.3, P-384 + ML-KEM-1024 hybrid key exchange only, CNSA 2.0; the
+  probe never falls back to a classical group).
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect.
 - **Treatments are checked here first**, in the order every heals probe uses:
@@ -69,3 +72,9 @@ Status: first version, protocol 1.2. Not released yet.
 The protocol is defined in heals-dev/app (`protocol/`); `tools/sync-sdks.sh`
 there copies the definition and the vectors into each SDK repository.
 `tools/ci.sh` runs the same checks as CI.
+
+## Trademarks
+
+Go and the Go logo are trademarks of Google LLC. The logo above is the
+official Go logo, unmodified, from [go.dev](https://go.dev/blog/go-brand).
+This SDK is not affiliated with or endorsed by Google or the Go project.

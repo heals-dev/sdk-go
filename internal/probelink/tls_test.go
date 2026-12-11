@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,12 +156,12 @@ func startTLSHealer(t *testing.T, ca *testCA) (*tlsHealer, string) {
 	return h, lis.Addr().String()
 }
 
-func TestProfileIsTLS13WithHybridPQFirst(t *testing.T) {
+func TestProfileIsTLS13WithHybridPQOnly(t *testing.T) {
 	p := Profile()
 	if p.MinVersion != tls.VersionTLS13 || p.MaxVersion != tls.VersionTLS13 {
 		t.Errorf("versions: %x-%x", p.MinVersion, p.MaxVersion)
 	}
-	if p.CurvePreferences[0] != tls.SecP384r1MLKEM1024 || p.CurvePreferences[1] != tls.CurveP384 || len(p.CurvePreferences) != 2 {
+	if len(p.CurvePreferences) != 1 || p.CurvePreferences[0] != tls.SecP384r1MLKEM1024 {
 		t.Errorf("groups: %v", p.CurvePreferences)
 	}
 }
@@ -205,6 +206,62 @@ func mutualTLS(t *testing.T, alg string) {
 		t.Fatalf("no TLS connection; link stats %+v", l.Stats())
 	}
 	waitStatus(t, l, "ready")
+}
+
+// A server that offers only classical P-384 (CNSA 1.0) gets no connection:
+// the probe never falls back to a key exchange without ML-KEM-1024.
+func TestAServerWithoutMLKEM1024IsRefused(t *testing.T) {
+	ca := newCA(t)
+	certFile, keyFile := ca.leaf(t, "healer", "localhost", "")
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		Certificates:     []tls.Certificate{cert},
+		CurvePreferences: []tls.CurveID{tls.CurveP384},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	errs := make(chan error, 4)
+	go func() {
+		for {
+			c, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			errs <- c.(*tls.Conn).Handshake()
+			_ = c.Close()
+		}
+	}()
+
+	clientCert, clientKey := ca.leaf(t, "probe", "", "spiffe://heals.dev/patient/checkout")
+	tlsCfg, err := ClientTLS(clientCert, clientKey, filepath.Join(ca.dir, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg.ServerName = "localhost"
+	cfg := testConfig(lis.Addr().String())
+	cfg.TLS = tlsCfg
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l := New(cfg)
+	go l.Run(ctx)
+
+	select {
+	case err := <-errs:
+		if err == nil || !strings.Contains(err.Error(), "no key exchanges supported by both client and server") {
+			t.Fatalf("handshake: got %v, want no common key exchange group", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the probe never tried to connect")
+	}
+	if l.Stats().Status == "ready" {
+		t.Fatal("connected without ML-KEM-1024")
+	}
 }
 
 func TestHealerRefusesAProbeWithoutACertificate(t *testing.T) {

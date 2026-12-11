@@ -8,13 +8,14 @@ import (
 	"os"
 )
 
-// Groups is the key-exchange preference of the probe-link TLS profile:
-// P-384 + ML-KEM-1024 hybrid (RFC 10024) first, then P-384. It matches the
-// healer's HealProtocol.TLS (NSA PP-26-4956, CNSA 2.0).
-var Groups = []tls.CurveID{tls.SecP384r1MLKEM1024, tls.CurveP384}
+// Groups is the key exchange of the probe-link TLS profile: the P-384 +
+// ML-KEM-1024 hybrid (RFC 10024) only, so the probe never falls back to a
+// classical group. The healer's HealProtocol.TLS offers it first
+// (NSA PP-26-4956, CNSA 2.0).
+var Groups = []tls.CurveID{tls.SecP384r1MLKEM1024}
 
 // Profile returns the TLS settings for probe links: TLS 1.3 only, the hybrid
-// post-quantum group first. Go doesn't let TLS 1.3 cipher suites be
+// post-quantum group only. Go doesn't let TLS 1.3 cipher suites be
 // configured; the healer only accepts TLS_AES_256_GCM_SHA384. Certificates
 // may be ML-DSA-87 (CNSA 2.0) or P-384; ML-DSA keys must be seed-only PKCS#8
 // (tools/dev/certs.sh writes them so).
