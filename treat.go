@@ -109,11 +109,15 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 			return e.validate(s, params)
 		},
 	})
+	// A step refused past the session check spends its nonce as well: sent
+	// again later in the session, it is a replay, not a second chance.
+	if step != nil && admission.SpendsNonce(reason) {
+		e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
+	}
 	if reason != "" {
 		e.log.Warn("heals: treatment refused", "reason", reason)
 		return rejected(env, step, reason)
 	}
-	e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
 	e.recent = append(e.recent, now)
 	// Validation may have taken a while: the switch is read again right
 	// before the remedy (or rollback) runs.

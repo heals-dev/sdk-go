@@ -36,6 +36,19 @@ const (
 	InvalidParams   Reason = "invalid_params"
 )
 
+// SpendsNonce says whether a step that ends with reason r uses up its nonce,
+// so the same envelope is a replay from then on: an admitted step (empty
+// reason) and every refusal past the signature, patient, expiry and session
+// checks. A step refused for a passing reason (the kill switch, a rate limit,
+// its params) can't be sent again and run later in the session.
+func SpendsNonce(r Reason) bool {
+	switch r {
+	case "", UnknownRemedy, KillSwitch, RateLimited, InvalidParams:
+		return true
+	}
+	return false
+}
+
 // Algorithm names on the wire.
 const (
 	MLDSA87   = "ml-dsa-87"

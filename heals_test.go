@@ -653,6 +653,48 @@ func TestAQueuedStepWhoseSessionEndedDoesNotRun(t *testing.T) {
 	}
 }
 
+// A step refused past the session check spends its nonce: sent again in the
+// same session once the refusal no longer holds, it is a replay and doesn't
+// run. One refused at the session check keeps it.
+func TestARefusedStepSpendsItsNonce(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := 0
+	remedies := map[string]Remedy{
+		"bump": {Name: "bump", Description: "x", Reversibility: ForwardOnly,
+			Apply: func(context.Context, map[string]any) (any, error) { ran++; return nil, nil }},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: time.Second, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	env := func(session string) *healsv1.SignedEnvelope {
+		return key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = "bump"; s.SessionId = session }).GetTreatment().GetEnvelope()
+	}
+	reason := func(r *healsv1.TreatmentResult) healsv1.RejectReason { return r.GetRejectReason() }
+
+	killed := env("s")
+	e.setKillSwitch(true)
+	if r := e.handle(context.Background(), "checkout", "s", killed); reason(r) != healsv1.RejectReason_REJECT_REASON_KILL_SWITCH {
+		t.Fatalf("kill switch on: %v", r)
+	}
+	e.setKillSwitch(false)
+	if r := e.handle(context.Background(), "checkout", "s", killed); reason(r) != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("sent again: %v", r)
+	}
+
+	elsewhere := env("s")
+	if r := e.handle(context.Background(), "checkout", "other", elsewhere); reason(r) != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("other session: %v", r)
+	}
+	if r := e.handle(context.Background(), "checkout", "s", elsewhere); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("its own session: %v", r)
+	}
+	if ran != 1 {
+		t.Fatalf("ran %d times, want 1", ran)
+	}
+}
+
 func TestTheKillSwitchIsReadAgainBeforeTheRemedyRuns(t *testing.T) {
 	key := newKey(t)
 	keys, err := admission.ReadPinned(key.file)

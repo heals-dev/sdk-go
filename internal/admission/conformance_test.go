@@ -40,6 +40,7 @@ type vectors struct {
 		EnvelopeB64    string `json:"envelope_b64"`
 		Expect         string `json:"expect"`
 		SignatureValid bool   `json:"signature_valid"`
+		SpendsNonce    bool   `json:"spends_nonce"`
 		Context        struct {
 			AllowedAlgorithms []string `json:"allowed_algorithms"`
 			KillSwitch        bool     `json:"kill_switch"`
@@ -182,13 +183,16 @@ func TestAdmissionOrder(t *testing.T) {
 				return errors.New("invalid")
 			},
 		}
-		_, reason := admission.Admit(&env, ctx)
+		step, reason := admission.Admit(&env, ctx)
 		got := string(reason)
 		if got == "" {
 			got = "ok"
 		}
 		if got != c.Expect {
 			t.Errorf("%s: got %s, want %s", c.Name, got, c.Expect)
+		}
+		if spends := step != nil && admission.SpendsNonce(reason); spends != c.SpendsNonce {
+			t.Errorf("%s: spends nonce %v, want %v", c.Name, spends, c.SpendsNonce)
 		}
 	}
 }
