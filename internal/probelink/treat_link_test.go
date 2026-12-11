@@ -50,8 +50,8 @@ func TestTreatmentsRunAndResultsGoBack(t *testing.T) {
 
 	cfg := testConfig(lis.Addr().String())
 	cfg.Remedies = []*healsv1.RemedyDescriptor{{Name: "rollback_rollout", Level: 2}}
-	cfg.Treat = func(_ context.Context, patient string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
-		return &healsv1.TreatmentResult{TreatmentId: patient + "/" + env.GetKeyId(), Outcome: healsv1.Outcome_OUTCOME_APPLIED}
+	cfg.Treat = func(_ context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+		return &healsv1.TreatmentResult{TreatmentId: patient + "/" + session + "/" + env.GetKeyId(), Outcome: healsv1.Outcome_OUTCOME_APPLIED}
 	}
 	runLink(t, cfg)
 
@@ -65,7 +65,8 @@ func TestTreatmentsRunAndResultsGoBack(t *testing.T) {
 	}
 	select {
 	case r := <-h.result:
-		if r.GetTreatmentId() != "checkout/k" || r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		// The executor learns the session the step arrived on (Welcome's).
+		if r.GetTreatmentId() != "checkout/s-t/k" || r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
 			t.Fatalf("result: %v", r)
 		}
 	case <-time.After(5 * time.Second):
@@ -75,7 +76,7 @@ func TestTreatmentsRunAndResultsGoBack(t *testing.T) {
 
 func TestWithoutAnExecutorTreatmentsAreRefused(t *testing.T) {
 	l := New(testConfig("unused"))
-	if r := l.treat(context.Background(), &healsv1.SignedEnvelope{}); r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED {
+	if r := l.treat(context.Background(), "s", &healsv1.SignedEnvelope{}); r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED {
 		t.Fatalf("got %v", r)
 	}
 }

@@ -51,9 +51,10 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384), this
   patient, not expired (expired more than 30 s ago, issued more than 30 s in
-  the future, valid for more than 300 s, or issued before this probe started:
-  so a captured step can't be replayed after a restart), not replayed, a
-  registered remedy, the kill switch off
+  the future, valid for more than 300 s, or issued before this probe
+  started), issued for this link's session and not replayed (every step names
+  the session it was issued for; a restart or reconnect starts a new one, so a
+  captured step can't run again), a registered remedy, the kill switch off
   (`probe.SetKillSwitch`), within the rate limit (6 a minute), and the remedy's
   own `Validate`. A remedy runs with a deadline (10 s) on its `ctx`, and must
   honour it; a panic or an overrun is reported as a failure, never a crash of
@@ -73,7 +74,7 @@ A full example is `examples/checkout`: it reports payment failures and
 registers `open_circuit`; `tools/dev/sdk-demo.sh` in heals-dev/app shows the
 healer fixing it end to end.
 
-Status: first version, protocol 1.2. Not released yet.
+Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not released yet.
 
 ## In this repository
 

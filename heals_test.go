@@ -59,7 +59,7 @@ func (h *fakeHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessag
 		switch {
 		case msg.GetHello() != nil:
 			h.hello <- msg.GetHello()
-			w := &healsv1.Welcome{SessionId: "s", MaxBatchSize: 50, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
+			w := &healsv1.Welcome{SessionId: "s", MaxBatchSize: 50, HeartbeatSeconds: 60, ProtocolVersion: "1.3"}
 			h.out <- &healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}
 		case msg.GetSignals() != nil:
 			b := msg.GetSignals()
@@ -123,6 +123,8 @@ func (k healerKey) treatment(t *testing.T, mod func(*healsv1.TreatmentStep)) *he
 	s := &healsv1.TreatmentStep{
 		TreatmentId: "t1", Patient: "checkout", Action: healsv1.Action_ACTION_APPLY, Remedy: "bump",
 		Params: params, IssuedAt: timestamppb.Now(), ExpiresAt: timestamppb.New(time.Now().Add(time.Minute)), Nonce: nonce,
+		// The fake healer's Welcome names session "s" (protocol 1.3).
+		SessionId: "s",
 	}
 	if mod != nil {
 		mod(s)
@@ -212,7 +214,7 @@ func TestHelloRemediesAndSignalsWithAcks(t *testing.T) {
 	p := probe(t, addr, nil, &counter{})
 
 	hello := recv(t, h.hello)
-	if hello.GetProbeKind() != "sdk-go" || hello.GetProtocolVersion() != "1.2" {
+	if hello.GetProbeKind() != "sdk-go" || hello.GetProtocolVersion() != "1.3" {
 		t.Fatalf("hello: %v", hello)
 	}
 	if rs := hello.GetRemedies(); len(rs) != 1 || rs[0].GetName() != "bump" || rs[0].GetLevel() != 2 ||
@@ -335,10 +337,10 @@ func TestRemediesThatPanicOrHangAreFailures(t *testing.T) {
 	env := func(remedy string) *healsv1.SignedEnvelope {
 		return key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = remedy }).GetTreatment().GetEnvelope()
 	}
-	if r := e.handle(context.Background(), "checkout", env("panics")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "remedy panicked: oops" {
+	if r := e.handle(context.Background(), "checkout", "s", env("panics")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "remedy panicked: oops" {
 		t.Fatalf("panic: %v", r)
 	}
-	if r := e.handle(context.Background(), "checkout", env("hangs")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || !strings.HasPrefix(r.GetDetail(), "overran deadline") {
+	if r := e.handle(context.Background(), "checkout", "s", env("hangs")); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || !strings.HasPrefix(r.GetDetail(), "overran deadline") {
 		t.Fatalf("hang: %v", r)
 	}
 }
@@ -370,7 +372,7 @@ func TestALateRemedyKeepsItsUndoAndUndoRunsOnce(t *testing.T) {
 	}
 	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: 100 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
 	apply := key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = "slow" }).GetTreatment().GetEnvelope()
-	r := e.handle(context.Background(), "checkout", apply)
+	r := e.handle(context.Background(), "checkout", "s", apply)
 	if r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetUndoRef() == "" || !strings.HasPrefix(r.GetDetail(), "overran deadline") {
 		t.Fatalf("late apply: %v", r)
 	}
@@ -385,7 +387,7 @@ func TestALateRemedyKeepsItsUndoAndUndoRunsOnce(t *testing.T) {
 		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
 			s.Remedy, s.Action, s.UndoRef = "slow", healsv1.Action_ACTION_ROLLBACK, ref
 		}).GetTreatment().GetEnvelope()
-		return e.handle(context.Background(), "checkout", env)
+		return e.handle(context.Background(), "checkout", "s", env)
 	}
 	if r := rollback(); r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetDetail() != "target busy" {
 		t.Fatalf("first rollback: %v", r)
@@ -531,21 +533,59 @@ func TestNoReplayAfterARestart(t *testing.T) {
 
 	first := newExecutor(cfg, keys, remedies)
 	first.started = issued.Add(-time.Minute) // running before the step was issued
-	if r := first.handle(context.Background(), "checkout", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+	if r := first.handle(context.Background(), "checkout", "s", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
 		t.Fatalf("first run: %v", r)
 	}
 	restarted := newExecutor(cfg, keys, remedies)
-	if r := restarted.handle(context.Background(), "checkout", env); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED {
+	if r := restarted.handle(context.Background(), "checkout", "s", env); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED {
 		t.Fatalf("after a restart: %v", r)
 	}
 	for name, mod := range map[string]func(*healsv1.TreatmentStep){
 		"lifetime over 300 s":  func(s *healsv1.TreatmentStep) { s.ExpiresAt = timestamppb.New(time.Now().Add(10 * time.Minute)) },
 		"issued in the future": func(s *healsv1.TreatmentStep) { s.IssuedAt = timestamppb.New(time.Now().Add(2 * time.Minute)) },
 	} {
-		r := restarted.handle(context.Background(), "checkout", key.treatment(t, mod).GetTreatment().GetEnvelope())
+		r := restarted.handle(context.Background(), "checkout", "s", key.treatment(t, mod).GetTreatment().GetEnvelope())
 		if r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED {
 			t.Errorf("%s: %v", name, r)
 		}
+	}
+	if runs != 1 {
+		t.Fatalf("runs: %d", runs)
+	}
+}
+
+// A step is admitted only on the session it was issued for (protocol 1.3).
+// The audit's case: a step dated ahead of the probe's clock runs, the probe
+// restarts before that time, and the restart bound alone would admit it
+// again; the new session refuses it as a replay.
+func TestStepsAreBoundToTheirSession(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := 0
+	remedies := map[string]Remedy{"bump": {Name: "bump", Description: "x", Reversibility: ForwardOnly,
+		Apply: func(context.Context, map[string]any) (any, error) { runs++; return nil, nil }}}
+	cfg := Config{Patient: "checkout", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	e := newExecutor(cfg, keys, remedies)
+	for _, c := range []struct{ step, link string }{{"old", "s"}, {"", "s"}, {"s", ""}} {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) { s.SessionId = c.step }).GetTreatment().GetEnvelope()
+		if r := e.handle(context.Background(), "checkout", c.link, env); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+			t.Errorf("step %q on link %q: %v", c.step, c.link, r)
+		}
+	}
+
+	ahead := key.treatment(t, func(s *healsv1.TreatmentStep) {
+		s.IssuedAt = timestamppb.New(time.Now().Add(20 * time.Second))
+		s.ExpiresAt = timestamppb.New(time.Now().Add(80 * time.Second))
+	}).GetTreatment().GetEnvelope()
+	if r := e.handle(context.Background(), "checkout", "s", ahead); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("first run: %v", r)
+	}
+	restarted := newExecutor(cfg, keys, remedies)
+	if r := restarted.handle(context.Background(), "checkout", "s-after-restart", ahead); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Fatalf("after a restart: %v, want a replay", r)
 	}
 	if runs != 1 {
 		t.Fatalf("runs: %d", runs)

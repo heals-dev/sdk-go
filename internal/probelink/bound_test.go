@@ -75,8 +75,8 @@ func startFlood(t *testing.T, h *floodHealer) string {
 
 // blocking returns a Treat that holds every step until release is closed,
 // and records how many ran at once.
-func blocking(release <-chan struct{}, now, peak *atomic.Int32) func(context.Context, string, *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
-	return func(_ context.Context, _ string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+func blocking(release <-chan struct{}, now, peak *atomic.Int32) func(context.Context, string, string, *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+	return func(_ context.Context, _, _ string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 		n := now.Add(1)
 		for {
 			p := peak.Load()

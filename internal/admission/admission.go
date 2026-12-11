@@ -73,11 +73,16 @@ type Context struct {
 	// ran. No skew applies, so a restart soon after a step was issued can't
 	// readmit it. Every probe sets it; the zero time sets no bound.
 	StoreStartedAt time.Time
-	SeenNonce      func(nonce []byte) bool
-	Registered     func(remedy string) bool
-	KillSwitch     bool
-	WithinLimits   func(step *healsv1.TreatmentStep) bool
-	Validate       func(step *healsv1.TreatmentStep) error
+	// SessionID is the probe's current session (Welcome.session_id). A step
+	// issued for another session, or for none, is a replay: a restart or a
+	// reconnect starts a new session, so a captured step can't run again,
+	// whatever its times say (protocol 1.3). Empty admits nothing.
+	SessionID    string
+	SeenNonce    func(nonce []byte) bool
+	Registered   func(remedy string) bool
+	KillSwitch   bool
+	WithinLimits func(step *healsv1.TreatmentStep) bool
+	Validate     func(step *healsv1.TreatmentStep) error
 }
 
 // Admit runs every check in order. It returns the decoded step and an empty
@@ -91,6 +96,8 @@ func Admit(env *healsv1.SignedEnvelope, ctx Context) (*healsv1.TreatmentStep, Re
 		return step, PatientMismatch
 	case !fresh(step, ctx.Now, ctx.StoreStartedAt):
 		return step, Expired
+	case ctx.SessionID == "" || step.GetSessionId() != ctx.SessionID:
+		return step, Replay
 	case ctx.SeenNonce(step.GetNonce()):
 		return step, Replay
 	case !ctx.Registered(step.GetRemedy()):

@@ -704,7 +704,7 @@ type Hello struct {
 	Patient         string                 `protobuf:"bytes,1,opt,name=patient,proto3" json:"patient,omitempty"`
 	ProbeKind       string                 `protobuf:"bytes,2,opt,name=probe_kind,json=probeKind,proto3" json:"probe_kind,omitempty"` // "beam", "k8s", "sdk-go", "sdk-python", ...
 	ProbeVersion    string                 `protobuf:"bytes,3,opt,name=probe_version,json=probeVersion,proto3" json:"probe_version,omitempty"`
-	ProtocolVersion string                 `protobuf:"bytes,4,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"` // "1.0"
+	ProtocolVersion string                 `protobuf:"bytes,4,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"` // "1.3"; the healer serves 1.3 and later
 	Remedies        []*RemedyDescriptor    `protobuf:"bytes,5,rep,name=remedies,proto3" json:"remedies,omitempty"`
 	Vitals          []string               `protobuf:"bytes,6,rep,name=vitals,proto3" json:"vitals,omitempty"`
 	Queries         []string               `protobuf:"bytes,7,rep,name=queries,proto3" json:"queries,omitempty"` // read-only queries this probe answers
@@ -1306,17 +1306,22 @@ func (x *BatchAck) GetRetry() bool {
 
 // What the healer signs. Serialized into SignedEnvelope.payload.
 type TreatmentStep struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TreatmentId   string                 `protobuf:"bytes,1,opt,name=treatment_id,json=treatmentId,proto3" json:"treatment_id,omitempty"`
-	StepIndex     uint32                 `protobuf:"varint,2,opt,name=step_index,json=stepIndex,proto3" json:"step_index,omitempty"`
-	Patient       string                 `protobuf:"bytes,3,opt,name=patient,proto3" json:"patient,omitempty"`
-	Action        Action                 `protobuf:"varint,4,opt,name=action,proto3,enum=heals.v1.Action" json:"action,omitempty"`
-	Remedy        string                 `protobuf:"bytes,5,opt,name=remedy,proto3" json:"remedy,omitempty"`
-	Params        *structpb.Struct       `protobuf:"bytes,6,opt,name=params,proto3" json:"params,omitempty"`
-	UndoRef       string                 `protobuf:"bytes,7,opt,name=undo_ref,json=undoRef,proto3" json:"undo_ref,omitempty"` // for ACTION_ROLLBACK
-	IssuedAt      *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=issued_at,json=issuedAt,proto3" json:"issued_at,omitempty"`
-	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
-	Nonce         []byte                 `protobuf:"bytes,10,opt,name=nonce,proto3" json:"nonce,omitempty"` // 16 random bytes
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	TreatmentId string                 `protobuf:"bytes,1,opt,name=treatment_id,json=treatmentId,proto3" json:"treatment_id,omitempty"`
+	StepIndex   uint32                 `protobuf:"varint,2,opt,name=step_index,json=stepIndex,proto3" json:"step_index,omitempty"`
+	Patient     string                 `protobuf:"bytes,3,opt,name=patient,proto3" json:"patient,omitempty"`
+	Action      Action                 `protobuf:"varint,4,opt,name=action,proto3,enum=heals.v1.Action" json:"action,omitempty"`
+	Remedy      string                 `protobuf:"bytes,5,opt,name=remedy,proto3" json:"remedy,omitempty"`
+	Params      *structpb.Struct       `protobuf:"bytes,6,opt,name=params,proto3" json:"params,omitempty"`
+	UndoRef     string                 `protobuf:"bytes,7,opt,name=undo_ref,json=undoRef,proto3" json:"undo_ref,omitempty"` // for ACTION_ROLLBACK
+	IssuedAt    *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=issued_at,json=issuedAt,proto3" json:"issued_at,omitempty"`
+	ExpiresAt   *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	Nonce       []byte                 `protobuf:"bytes,10,opt,name=nonce,proto3" json:"nonce,omitempty"` // 16 random bytes
+	// The session (Welcome.session_id) this step was issued for. A probe admits
+	// a step only on that session and refuses any other, an empty one
+	// included, as a replay: a restart or reconnect starts a new session, so a
+	// captured step can't run again. Added in protocol 1.3.
+	SessionId     string `protobuf:"bytes,11,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1419,6 +1424,13 @@ func (x *TreatmentStep) GetNonce() []byte {
 		return x.Nonce
 	}
 	return nil
+}
+
+func (x *TreatmentStep) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
 }
 
 type SignedEnvelope struct {
@@ -1824,7 +1836,7 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\bbatch_id\x18\x01 \x01(\x04R\abatchId\x12\x1a\n" +
 	"\baccepted\x18\x02 \x01(\rR\baccepted\x12\x1a\n" +
 	"\brejected\x18\x03 \x01(\rR\brejected\x12\x14\n" +
-	"\x05retry\x18\x04 \x01(\bR\x05retry\"\x83\x03\n" +
+	"\x05retry\x18\x04 \x01(\bR\x05retry\"\xa2\x03\n" +
 	"\rTreatmentStep\x12!\n" +
 	"\ftreatment_id\x18\x01 \x01(\tR\vtreatmentId\x12\x1d\n" +
 	"\n" +
@@ -1838,7 +1850,9 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\n" +
 	"expires_at\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12\x14\n" +
 	"\x05nonce\x18\n" +
-	" \x01(\fR\x05nonce\"}\n" +
+	" \x01(\fR\x05nonce\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\v \x01(\tR\tsessionId\"}\n" +
 	"\x0eSignedEnvelope\x12\x18\n" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12\x15\n" +
 	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x12\x1c\n" +

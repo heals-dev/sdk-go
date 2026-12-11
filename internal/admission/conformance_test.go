@@ -48,6 +48,7 @@ type vectors struct {
 			Registered        []string `json:"registered"`
 			SeenNoncesHex     []string `json:"seen_nonces_hex"`
 			StoreStartedAt    string   `json:"store_started_at"`
+			SessionID         string   `json:"session_id"`
 			ValidParams       bool     `json:"valid_params"`
 			WithinLimits      bool     `json:"within_limits"`
 		} `json:"context"`
@@ -169,6 +170,7 @@ func TestAdmissionOrder(t *testing.T) {
 			Patient:           cx.Patient,
 			Now:               now,
 			StoreStartedAt:    started,
+			SessionID:         cx.SessionID,
 			SeenNonce:         func(n []byte) bool { return slices.Contains(cx.SeenNoncesHex, hex.EncodeToString(n)) },
 			Registered:        func(r string) bool { return slices.Contains(cx.Registered, r) },
 			KillSwitch:        cx.KillSwitch,

@@ -41,7 +41,7 @@ import (
 )
 
 // ProtocolVersion is the probe protocol version this link speaks.
-const ProtocolVersion = "1.2"
+const ProtocolVersion = "1.3"
 
 // MaxTreatments is how many treatment steps may be in flight (the executor
 // runs them one at a time). A request past
@@ -67,7 +67,7 @@ type Config struct {
 	// for this link's patient (package treat). Without Treat, every
 	// treatment is answered as refused.
 	Remedies []*healsv1.RemedyDescriptor
-	Treat    func(ctx context.Context, patient string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
+	Treat    func(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
 }
 
 // Link is one patient's connection to the healer.
@@ -229,7 +229,8 @@ func (l *Link) session(ctx context.Context) error {
 	if w == nil {
 		return fmt.Errorf("expected Welcome, got %T", first.GetBody())
 	}
-	l.setStatus("ready", w.GetSessionId())
+	session := w.GetSessionId()
+	l.setStatus("ready", session)
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
 	l.mu.Unlock()
@@ -258,7 +259,7 @@ func (l *Link) session(ctx context.Context) error {
 				l.ack(a)
 			}
 			if req := m.GetTreatment(); req != nil {
-				l.dispatch(sctx, req.GetEnvelope(), results)
+				l.dispatch(sctx, session, req.GetEnvelope(), results)
 			}
 		}
 	}()
@@ -343,7 +344,7 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 // dispatch runs a treatment step when a slot is free, else answers it
 // REJECTED (rate_limited) at once. Results are handed over only while the
 // session lives: after it ends nothing waits on a reader that is gone.
-func (l *Link) dispatch(sctx context.Context, env *healsv1.SignedEnvelope, results chan<- *healsv1.TreatmentResult) {
+func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.SignedEnvelope, results chan<- *healsv1.TreatmentResult) {
 	deliver := func(r *healsv1.TreatmentResult) {
 		select {
 		case results <- r:
@@ -367,7 +368,7 @@ func (l *Link) dispatch(sctx context.Context, env *healsv1.SignedEnvelope, resul
 	}
 	go func() {
 		defer func() { <-l.slots }()
-		deliver(l.treat(sctx, env))
+		deliver(l.treat(sctx, session, env))
 	}()
 }
 
@@ -386,9 +387,9 @@ func busy(env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 // running reports the treatment steps in flight.
 func (l *Link) running() int { return len(l.slots) }
 
-func (l *Link) treat(ctx context.Context, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
+func (l *Link) treat(ctx context.Context, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 	if l.cfg.Treat != nil {
-		return l.cfg.Treat(ctx, l.cfg.Patient, env)
+		return l.cfg.Treat(ctx, l.cfg.Patient, session, env)
 	}
 	return &healsv1.TreatmentResult{Outcome: healsv1.Outcome_OUTCOME_REJECTED, RejectReason: healsv1.RejectReason_REJECT_REASON_UNKNOWN_REMEDY}
 }
