@@ -105,9 +105,3 @@ Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not relea
 The protocol is defined in heals-dev/app (`protocol/`); `tools/sync-sdks.sh`
 there copies the definition and the vectors into each SDK repository.
 `tools/ci.sh` runs the same checks as CI.
-
-## Trademarks
-
-Go and the Go logo are trademarks of Google LLC. The logo above is the
-official Go logo, unmodified, from [go.dev](https://go.dev/blog/go-brand).
-This SDK is not affiliated with or endorsed by Google or the Go project.
