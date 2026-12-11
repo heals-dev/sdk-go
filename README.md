@@ -51,8 +51,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   (`probe.SetKillSwitch`), within the rate limit (6 a minute), and the remedy's
   own `Validate`. A remedy runs with a deadline (10 s); a panic or an overrun is
   reported as a failure, never a crash of your service. Undo data stays here.
-  At most 4 steps run at once; a step past that is refused (`rate_limited`)
-  without running.
+  Steps run one at a time; at most 4 are in flight, and a step past that is
+  refused (`rate_limited`) without running.
 - **Text is made valid UTF-8** before it goes out (bad bytes become U+FFFD),
   and cut on a character boundary, so one bad string can't stop the link.
 - **Params arrive as JSON:** string keys, strings, booleans, numbers as `float64`.

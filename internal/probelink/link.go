@@ -42,7 +42,8 @@ import (
 // ProtocolVersion is the probe protocol version this link speaks.
 const ProtocolVersion = "1.2"
 
-// MaxTreatments is how many treatment steps may run at once. A request past
+// MaxTreatments is how many treatment steps may be in flight (the executor
+// runs them one at a time). A request past
 // it is answered REJECTED (rate_limited) without starting any work, so a
 // healer can't make the service start unbounded work.
 const MaxTreatments = 4
