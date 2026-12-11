@@ -606,6 +606,53 @@ func TestStepsAreBoundToTheirSession(t *testing.T) {
 	}
 }
 
+// A step still queued when its session ends is refused, never run: its
+// result and undo_ref could no longer reach the healer.
+func TestAQueuedStepWhoseSessionEndedDoesNotRun(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runs atomic.Int32
+	release := make(chan struct{})
+	remedies := map[string]Remedy{
+		"hold": {Name: "hold", Description: "x", Reversibility: ForwardOnly,
+			Apply: func(context.Context, map[string]any) (any, error) { <-release; return nil, nil }},
+		"bump": {Name: "bump", Description: "x", Reversibility: ForwardOnly,
+			Apply: func(context.Context, map[string]any) (any, error) { runs.Add(1); return nil, nil }},
+	}
+	e := newExecutor(Config{Patient: "checkout", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	env := func(remedy string) *healsv1.SignedEnvelope {
+		return key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = remedy }).GetTreatment().GetEnvelope()
+	}
+
+	sctx, endSession := context.WithCancel(context.Background())
+	held := make(chan struct{})
+	go func() { e.handle(sctx, "checkout", "s", env("hold")); close(held) }()
+	time.Sleep(30 * time.Millisecond) // "hold" holds the executor
+
+	queued := make(chan *healsv1.TreatmentResult, 1)
+	go func() { queued <- e.handle(sctx, "checkout", "s", env("bump")) }()
+	time.Sleep(30 * time.Millisecond) // "bump" waits for the executor
+
+	endSession()
+	close(release)
+	<-held
+	if r := <-queued; r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_REPLAY {
+		t.Errorf("queued step: %v, want refused as a replay", r)
+	}
+	if n := runs.Load(); n != 0 {
+		t.Errorf("the queued step's remedy ran %d times after its session ended", n)
+	}
+
+	// The remedy is never started with a context that is already done.
+	started := false
+	if err := safe(sctx, func(context.Context) error { started = true; return nil }); err == nil || started {
+		t.Errorf("safe on a done context: err %v, started %v", err, started)
+	}
+}
+
 func TestTheKillSwitchIsReadAgainBeforeTheRemedyRuns(t *testing.T) {
 	key := newKey(t)
 	keys, err := admission.ReadPinned(key.file)

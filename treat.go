@@ -80,10 +80,16 @@ func (e *executor) setKillSwitch(on bool) { e.kill.Store(on) }
 
 // handle admits and runs one step that arrived on the link session `session`
 // (a step issued for any other session is a replay); it always returns a
-// result.
+// result. ctx lives as long as that session: a step still queued (waiting
+// for e.mu) when the session ends is refused as a replay, without running,
+// since its result and undo_ref could no longer reach the healer.
 func (e *executor) handle(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if ctx.Err() != nil {
+		e.log.Warn("heals: treatment refused: its session ended", "reason", admission.Replay)
+		return rejected(env, nil, admission.Replay)
+	}
 	now := e.now()
 	e.prune(now)
 
@@ -114,6 +120,11 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	if e.kill.Load() {
 		e.log.Warn("heals: treatment refused", "reason", admission.KillSwitch)
 		return rejected(env, step, admission.KillSwitch)
+	}
+	// So may the session have ended.
+	if ctx.Err() != nil {
+		e.log.Warn("heals: treatment refused: its session ended", "reason", admission.Replay)
+		return rejected(env, step, admission.Replay)
 	}
 	res := e.run(ctx, step, params)
 	// Ids and names in the step are the healer's: logged quoted and bounded.
@@ -239,8 +250,11 @@ func (e *executor) keepUndo(ref, remedy string, undo any) {
 }
 
 // safe runs a remedy with its deadline; a panic or an overrun is an error,
-// never a crash of the service.
+// never a crash of the service. f is not started once ctx is done.
 func safe(ctx context.Context, f func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	done := make(chan error, 1)
 	go func() {
 		defer func() {
