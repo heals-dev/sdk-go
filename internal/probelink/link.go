@@ -533,7 +533,7 @@ func (l *Link) Run(ctx context.Context) {
 	}
 }
 
-func (l *Link) session(ctx context.Context) error {
+func (l *Link) session(ctx context.Context) (err error) {
 	l.setStatus("connecting", "")
 	addr := l.cfg.Addr
 	creds := insecure.NewCredentials()
@@ -600,6 +600,18 @@ func (l *Link) session(ctx context.Context) error {
 	}
 	l.setStatus("ready", session)
 	l.welcomed = time.Now()
+	// A tenth past its maximum age the session ends, in flight or not and
+	// whatever it is doing: the stream's context is cancelled, so a send the
+	// peer drags out (a resend, a long flush) ends too, not only the loop
+	// below between them. The bound so holds however the peer answers.
+	var overdue atomic.Bool
+	hard := time.AfterFunc(l.maxAge+l.ageGrace, func() { overdue.Store(true); cancel() })
+	defer hard.Stop()
+	defer func() {
+		if overdue.Load() {
+			err = errSessionAged
+		}
+	}()
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
 	l.mu.Unlock()
@@ -669,8 +681,6 @@ func (l *Link) session(ctx context.Context) error {
 	defer beat.Stop()
 	age := time.NewTimer(l.maxAge - time.Duration(rand.Int64N(int64(l.maxAge)/10+1)))
 	defer age.Stop()
-	overdue := time.NewTimer(l.maxAge + l.ageGrace)
-	defer overdue.Stop()
 	aged := false
 
 	for {
@@ -687,10 +697,6 @@ func (l *Link) session(ctx context.Context) error {
 		select {
 		case <-age.C:
 			aged = true
-		case <-overdue.C:
-			// A tenth past it, in flight or not: the bound holds whatever the
-			// peer keeps going.
-			return errSessionAged
 		case <-ctx.Done():
 			_ = stream.CloseSend()
 			return ctx.Err()

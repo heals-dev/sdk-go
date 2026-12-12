@@ -2,11 +2,14 @@ package probelink
 
 import (
 	"context"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // agingHealer welcomes each probe, answers every heartbeat, sends each
@@ -169,5 +172,41 @@ func TestASessionAtItsMaximumAgeWaitsForItsStep(t *testing.T) {
 	case r := <-undelivered:
 		t.Fatalf("result undelivered: %v", r)
 	default:
+	}
+}
+
+// A session ends a tenth past its maximum age even while a send is blocked
+// (a peer that withholds HTTP/2 window, or opens it only just in time for
+// each send): the bound is on the stream, not only on the loop between sends.
+func TestASessionEndsAtItsHardAgeDuringABlockedSend(t *testing.T) {
+	h := &stallHealer{hellos: make(chan struct{}, 8)}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(grpc.InitialWindowSize(1<<16), grpc.InitialConnWindowSize(1<<16))
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	cfg := testConfig(lis.Addr().String())
+	cfg.SendTimeout = time.Hour // only the age can end the blocked send
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l := New(cfg)
+	l.maxAge, l.ageGrace = 200*time.Millisecond, 100*time.Millisecond
+	data, _ := structpb.NewStruct(map[string]any{"blob": strings.Repeat("x", 30<<10)})
+	// Two batches (1 MiB each at most) in the first flush: the first
+	// overruns the window, the second waits for it.
+	for range 60 {
+		l.Enqueue(&healsv1.Signal{Id: "s", Patient: "checkout", Data: data})
+	}
+	go l.Run(ctx)
+
+	<-h.hellos
+	select {
+	case <-h.hellos:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a blocked send held the session past its maximum age")
 	}
 }
