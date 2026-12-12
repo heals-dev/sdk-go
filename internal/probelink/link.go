@@ -460,7 +460,8 @@ func (l *Link) session(ctx context.Context) error {
 	results := newOutbox()
 	defer func() {
 		// The session is over: steps still waiting for the executor are
-		// refused before the undelivered ones are rolled back.
+		// refused before the undelivered ones are rolled back. Those still
+		// running are handed on with these, by the last to finish.
 		cancel()
 		if left := results.close(); len(left) > 0 {
 			go l.undelivered(left...) // they may roll back: the link doesn't wait
@@ -675,10 +676,11 @@ func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.Signe
 		}
 		return
 	}
+	results.start()
 	go func() {
 		it := queued{res: l.treat(sctx, session, env), done: func() { <-l.slots }}
-		if !results.put(it) {
-			l.undelivered(it)
+		if left := results.finish(it); len(left) > 0 {
+			l.undelivered(left...)
 		}
 	}()
 }
@@ -717,7 +719,10 @@ type queued struct {
 }
 
 // outbox holds one session's treatment results until its main loop sends
-// them. Once closed (the session ended) it takes nothing more.
+// them. Once closed (the session ended) it takes nothing more to send: what
+// is left, and the results of the session's steps still running, are handed
+// on together once the last of those steps is done (see leftover), so they
+// can be rolled back newest first.
 type outbox struct {
 	ready chan struct{} // signalled when something is put
 
@@ -725,20 +730,41 @@ type outbox struct {
 	closed  bool
 	items   []queued
 	refused int // busy refusals among items
+	running int // steps dispatched on this session that have not finished
 }
 
 func newOutbox() *outbox { return &outbox{ready: make(chan struct{}, 1)} }
 
-// put queues a step's result; false once the session has ended.
-func (o *outbox) put(it queued) bool {
+// start records a step dispatched on this session; finish ends it.
+func (o *outbox) start() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.closed {
-		return false
-	}
+	o.running++
+}
+
+// finish queues the result of a step started with start. Once the session
+// has ended it is kept instead, and the last step to finish gets everything
+// left over, for the caller to hand on as undelivered.
+func (o *outbox) finish(it queued) []queued {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.running--
 	o.items = append(o.items, it)
-	o.signal()
-	return true
+	if !o.closed {
+		o.signal()
+	}
+	return o.leftover()
+}
+
+// leftover takes what is left once the session has ended and none of its
+// steps is running; nil before. Callers hold mu.
+func (o *outbox) leftover() []queued {
+	if !o.closed || o.running > 0 {
+		return nil
+	}
+	items := o.items
+	o.items, o.refused = nil, 0
+	return items
 }
 
 // refusal queues a busy refusal unless maxRefusalsQueued already wait.
@@ -781,12 +807,14 @@ func (o *outbox) putBack(items []queued) {
 	o.items = append(append([]queued(nil), items...), o.items...)
 }
 
-// close takes what is left and refuses anything more.
+// close refuses anything more, and takes what is left unless a step of the
+// session is still running: then the last one to finish takes it, with its
+// own result (see finish).
 func (o *outbox) close() []queued {
 	o.mu.Lock()
+	defer o.mu.Unlock()
 	o.closed = true
-	o.mu.Unlock()
-	return o.take()
+	return o.leftover()
 }
 
 // busy answers a step refused because MaxTreatments are running. The ids

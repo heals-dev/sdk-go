@@ -52,7 +52,7 @@ func (s *floodStream) Send(m *healsv1.ProbeMessage) error {
 		s.l.Enqueue(sig("more"))
 	}
 	if s.result != nil && m.GetSignals() != nil {
-		s.box.put(queued{res: s.result, done: func() {}})
+		queue(s.box, queued{res: s.result, done: func() {}})
 		s.result = nil
 	}
 	return nil
@@ -190,13 +190,13 @@ func TestAResultWhoseSessionEndedIsUndelivered(t *testing.T) {
 func TestQueuedResultsAreUndeliveredWhenTheSessionEnds(t *testing.T) {
 	box := newOutbox()
 	freed := 0
-	box.put(queued{res: &healsv1.TreatmentResult{TreatmentId: "a", Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() { freed++ }})
+	queue(box, queued{res: &healsv1.TreatmentResult{TreatmentId: "a", Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() { freed++ }})
 	left := box.close()
 	if len(left) != 1 || left[0].res.GetTreatmentId() != "a" {
 		t.Fatalf("left: %v", left)
 	}
-	if box.put(queued{res: &healsv1.TreatmentResult{}, done: func() {}}) {
-		t.Fatal("a closed outbox took a result")
+	if late := queue(box, queued{res: &healsv1.TreatmentResult{}, done: func() {}}); len(late) != 1 {
+		t.Fatalf("a result after the session ended was not handed on: %v", late)
 	}
 	var got []*healsv1.TreatmentResult
 	l := New(testConfig("unused"))
@@ -212,6 +212,40 @@ func TestQueuedResultsAreUndeliveredWhenTheSessionEnds(t *testing.T) {
 	}
 }
 
+// queue runs a step on the outbox's session that finishes at once with it.
+func queue(box *outbox, it queued) []queued {
+	box.start()
+	return box.finish(it)
+}
+
+// A step still running when its session ends is handed on together with
+// the results queued before it, once it finishes: in one call, so the
+// executor rolls them back newest first.
+func TestAStepRunningWhenTheSessionEndsIsHandedOnWithTheQueuedOnes(t *testing.T) {
+	applied := func(id string) queued {
+		return queued{res: &healsv1.TreatmentResult{TreatmentId: id, Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() {}}
+	}
+	box := newOutbox()
+	queue(box, applied("a"))
+	box.start() // b is running
+	if left := box.close(); len(left) != 0 {
+		t.Fatalf("handed on before the running step finished: %d", len(left))
+	}
+	var calls [][]string
+	l := New(testConfig("unused"))
+	l.cfg.Undelivered = func(rs ...*healsv1.TreatmentResult) {
+		var ids []string
+		for _, r := range rs {
+			ids = append(ids, r.GetTreatmentId())
+		}
+		calls = append(calls, ids)
+	}
+	l.undelivered(box.finish(applied("b"))...)
+	if len(calls) != 1 || strings.Join(calls[0], ",") != "a,b" {
+		t.Fatalf("Undelivered calls: %v, want one with a, b", calls)
+	}
+}
+
 // failStream fails every send.
 type failStream struct{ linkStream }
 
@@ -223,13 +257,13 @@ func (failStream) Send(*healsv1.ProbeMessage) error { return errors.New("stream 
 func TestAFailedResultSendKeepsTheRestForTheSessionEnd(t *testing.T) {
 	box := newOutbox()
 	for _, id := range []string{"a", "b", "c"} {
-		box.put(queued{res: &healsv1.TreatmentResult{TreatmentId: id, Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() {}})
+		queue(box, queued{res: &healsv1.TreatmentResult{TreatmentId: id, Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() {}})
 	}
 	l := New(testConfig("unused"))
 	if err := l.sendResults(failStream{}, box); err == nil {
 		t.Fatal("a failed send was not an error")
 	}
-	box.put(queued{res: &healsv1.TreatmentResult{TreatmentId: "d", Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() {}})
+	queue(box, queued{res: &healsv1.TreatmentResult{TreatmentId: "d", Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() {}})
 	var ids []string
 	for _, it := range box.close() {
 		ids = append(ids, it.res.GetTreatmentId())
