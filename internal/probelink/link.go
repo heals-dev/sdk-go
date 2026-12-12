@@ -459,6 +459,9 @@ func (l *Link) session(ctx context.Context) error {
 	// session ends was never sent.
 	results := newOutbox()
 	defer func() {
+		// The session is over: steps still waiting for the executor are
+		// refused before the undelivered ones are rolled back.
+		cancel()
 		if left := results.close(); len(left) > 0 {
 			go l.undelivered(left...) // they may roll back: the link doesn't wait
 		}
@@ -546,8 +549,9 @@ func (b bounded) Send(m *healsv1.ProbeMessage) error {
 
 // sendResults sends every queued treatment result. One whose send fails
 // may or may not have reached the healer: it is logged, not handed on. The
-// ones after it, taken with it or queued since, never went out: they are
-// handed on as undelivered, so each frees its slot.
+// ones taken with it that were not sent go back to the outbox, ahead of any
+// queued since: the session, which ends on the error, hands them all on as
+// undelivered together, so each frees its slot.
 func (l *Link) sendResults(stream linkStream, box *outbox) error {
 	items := box.take()
 	for i, it := range items {
@@ -561,9 +565,7 @@ func (l *Link) sendResults(stream linkStream, box *outbox) error {
 			if ran(it.res) {
 				l.cfg.Log.Warn("heals: treatment result may not have reached the healer", resultAttrs(l.cfg.Patient, it.res)...)
 			}
-			if rest := append(items[i+1:], box.take()...); len(rest) > 0 {
-				go l.undelivered(rest...)
-			}
+			box.putBack(items[i+1:])
 			return err
 		}
 	}
@@ -765,6 +767,18 @@ func (o *outbox) take() []queued {
 	items := o.items
 	o.items, o.refused = nil, 0
 	return items
+}
+
+// putBack returns items taken but not sent to the front of the outbox, for
+// close to hand on. Only the session's main loop takes from the outbox, and
+// only it closes it, so it is still open.
+func (o *outbox) putBack(items []queued) {
+	if len(items) == 0 {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.items = append(append([]queued(nil), items...), o.items...)
 }
 
 // close takes what is left and refuses anything more.
