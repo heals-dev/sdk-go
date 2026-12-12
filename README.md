@@ -68,7 +68,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   it can't turn this check off); and a message from the healer may be at most 64 KiB (a
   treatment step needs a few KiB), which bounds what decoding one can
   allocate. More than 1000 messages from the healer within a minute
-  end the session, and the probe waits the
+  (counted across sessions, so ending one and reconnecting doesn't start
+  the minute over) end the session, and the probe waits the
   maximum backoff before it reconnects; a step refused before its signature
   is checked has only its treatment id and step index read from its payload,
   never its params. Strings from the healer are logged quoted and cut to 200 bytes.

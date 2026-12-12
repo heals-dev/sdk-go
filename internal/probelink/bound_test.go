@@ -3,6 +3,7 @@ package probelink
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"runtime"
 	"strings"
@@ -287,5 +288,63 @@ func TestMessagesWithinTheBoundKeepTheSession(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if starts, ends := h.sessions(); len(starts) != 1 || len(ends) != 0 {
 		t.Fatalf("sessions started %d, ended %d", len(starts), len(ends))
+	}
+}
+
+// burstHealer welcomes the probe, sends n heartbeats and ends the stream.
+type burstHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	n int
+}
+
+func (h *burstHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	msg, err := stream.Recv()
+	if err != nil {
+		return nil
+	}
+	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-burst"), HeartbeatSeconds: 60}
+	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
+	for range h.n {
+		if stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{}}}) != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+// messages is a log handler that passes on each record's message.
+type messages chan string
+
+func (m messages) Enabled(context.Context, slog.Level) bool { return true }
+func (m messages) WithAttrs([]slog.Attr) slog.Handler       { return m }
+func (m messages) WithGroup(string) slog.Handler            { return m }
+func (m messages) Handle(_ context.Context, rec slog.Record) error {
+	select {
+	case m <- rec.Message:
+	default:
+	}
+	return nil
+}
+
+// The bound on the healer's messages holds across sessions: a healer that
+// sends most of it, ends the session and lets the probe reconnect doesn't
+// get a new minute with each session.
+func TestTheHealerMessageBoundHoldsAcrossSessions(t *testing.T) {
+	addr := startFlood(t, &burstHealer{n: MaxHealerMessagesPerMinute * 6 / 10})
+	logs := make(messages, 1000)
+	cfg := testConfig(addr)
+	cfg.MinBackoff, cfg.MaxBackoff = 10*time.Millisecond, 50*time.Millisecond
+	cfg.Log = slog.New(logs)
+	runLink(t, cfg)
+	deadline := time.After(20 * time.Second)
+	for {
+		select {
+		case m := <-logs:
+			if strings.Contains(m, "too many messages") {
+				return
+			}
+		case <-deadline:
+			t.Fatal("sessions of 600 messages each, one after another, were never taken as a flood")
+		}
 	}
 }

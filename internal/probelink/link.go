@@ -119,9 +119,11 @@ const maxRefusalsQueued = 8
 // healer can't make the service start unbounded work.
 const MaxTreatments = 4
 
-// MaxHealerMessagesPerMinute bounds what the healer may send on one
-// session: past it within a minute the probe ends the session and waits the
-// maximum backoff before reconnecting, as after a refusal. A healer sends a
+// MaxHealerMessagesPerMinute bounds what the healer may send: past it
+// within a minute the probe ends the session and waits the maximum backoff
+// before reconnecting, as after a refusal. The minute is the link's, not a
+// session's: a healer that ends the session and lets the probe reconnect
+// doesn't start it over. A healer sends a
 // heartbeat answer, an ack for each batch and its treatment steps, far fewer;
 // a flood (a compromised healer, or a holder of its TLS identity without the
 // signing key) can't keep the service busy reading and refusing.
@@ -235,6 +237,9 @@ type Link struct {
 	// maxAge is MaxSessionAge, and ageGrace how long past it a session with
 	// something in flight may go on (a tenth of it); fields for tests.
 	maxAge, ageGrace time.Duration
+	// inbound counts the healer's messages (MaxHealerMessagesPerMinute)
+	// across sessions.
+	inbound inbound
 	// unconfirmed is the current session's results sent but not yet known
 	// to have been read; only Run's goroutine uses it (heard aside).
 	unconfirmed *unconfirmed
@@ -244,6 +249,25 @@ type Link struct {
 type buffered struct {
 	enc []byte
 	fp  string
+}
+
+// inbound counts messages in fixed one-minute windows (on the monotonic
+// clock). A session's reader uses it, and one ending may overlap the next.
+type inbound struct {
+	mu     sync.Mutex
+	window time.Time
+	n      int
+}
+
+// counted counts one message at now: false once there are too many.
+func (in *inbound) counted(now time.Time) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if now.Sub(in.window) >= time.Minute {
+		in.window, in.n = now, 0
+	}
+	in.n++
+	return in.n <= MaxHealerMessagesPerMinute
 }
 
 // maxUnconfirmed is how many sent results a session keeps until they are
@@ -584,7 +608,6 @@ func (l *Link) session(ctx context.Context) error {
 		}
 	}()
 	go func() {
-		window, inWindow := time.Now(), 0
 		for {
 			m, err := stream.Recv()
 			if err != nil {
@@ -592,10 +615,7 @@ func (l *Link) session(ctx context.Context) error {
 				return
 			}
 			now := time.Now()
-			if now.Sub(window) >= time.Minute { // monotonic
-				window, inWindow = now, 0
-			}
-			if inWindow++; inWindow > MaxHealerMessagesPerMinute {
+			if !l.inbound.counted(now) {
 				l.cfg.Log.Warn("heals: the healer sent too many messages; ending the session", "patient", l.cfg.Patient, "max_per_minute", MaxHealerMessagesPerMinute)
 				recvErr <- errFlooded
 				return
