@@ -24,7 +24,7 @@ import (
 // incident.
 type Signal struct {
 	Kind     string         // crash, vital, telemetry, log, ...
-	Source   string         // what reports it, e.g. "worker"
+	Source   string         // what reports it, e.g. "worker": a name from the code, not a client's input
 	Subject  string         // what it is about, e.g. "orders"
 	Severity string         // debug, info, warning, error, critical; default error
 	Data     map[string]any // JSON-like, nested at most MaxDataDepth; NaN and ±Inf go as strings; keep it small and free of secrets

@@ -87,9 +87,12 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   batches are kept encoded, so what they hold in memory is bounded by those
   sizes, whatever the data decodes to. When the buffer is full (1000
   signals by default) the oldest signal of the fingerprint with the most
-  signals buffered is dropped and counted, so a flood of one error (one a
-  client can trigger at will, say) pushes out its own repeats, not the
-  other incidents waiting to be sent. A batch is sent at most 5 times: one the
+  signals buffered, within the kind and source with the most, is dropped
+  and counted, so a flood of one error (one a client can trigger at will,
+  say) pushes out its own repeats, not the other incidents waiting to be
+  sent; one whose subject varies (a client's input in it) pushes out only
+  signals of its own kind and source. Keep a client's input out of the
+  kind and source. A batch is sent at most 5 times: one the
   healer never acknowledges is then given up and counted as dropped, so it
   can't hold up the link. Every send counts: after a reconnect only the
   oldest pending batch goes at once, and the ones behind it follow once the

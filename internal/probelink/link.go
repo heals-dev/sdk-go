@@ -2,8 +2,9 @@
 // probe protocol (docs/14-protocol.md): dial out, Hello, wait for Welcome,
 // then batches and heartbeats. A bounded buffer holds signals while the healer
 // is unreachable; when it is full a signal is dropped and counted (the oldest
-// of the fingerprint with the most signals buffered, so one noisy signal
-// can't push out the others), and the count goes out with the next batch.
+// of the fingerprint with the most signals buffered, within the kind and
+// source with the most, so one noisy signal can't push out the others, even
+// with a subject that varies), and the count goes out with the next batch.
 //
 // Delivery: when the healer acknowledges batches (protocol 1.2, announced in
 // Welcome), each batch carries a batch_id and stays pending until its
@@ -191,8 +192,10 @@ type Link struct {
 	// is a tree of objects), and what waits while the healer is unreachable
 	// must stay within MaxBuffer*MaxSignalBytes and MaxPending*MaxBatchBytes.
 	buf []buffered
-	// perPrint counts the buffered signals of each fingerprint (see evict).
+	// perPrint counts the buffered signals of each fingerprint, and perSource
+	// of each kind and source (see evict).
 	perPrint  map[string]int
+	perSource map[string]int
 	dropped   uint64
 	status    string
 	sessionID string
@@ -239,10 +242,16 @@ type Link struct {
 	unconfirmed *unconfirmed
 }
 
-// buffered is a signal in the buffer, encoded, with its fingerprint.
+// buffered is a signal in the buffer, encoded, with its fingerprint and
+// its kind and source (src).
 type buffered struct {
-	enc []byte
-	fp  string
+	enc     []byte
+	fp, src string
+}
+
+// bufferedOf is s as buffered, encoded as enc.
+func bufferedOf(s *healsv1.Signal, enc []byte) buffered {
+	return buffered{enc, s.GetFingerprint(), s.GetType() + "\x00" + s.GetSource()}
 }
 
 // inbound counts messages in fixed one-minute windows (on the monotonic
@@ -393,7 +402,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, perPrint: map[string]int{}, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: cfg.MaxBackoff, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, perPrint: map[string]int{}, perSource: map[string]int{}, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: cfg.MaxBackoff, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
 }
 
 // Enqueue buffers a signal; when the buffer is full one is dropped (see
@@ -407,8 +416,9 @@ func (l *Link) Enqueue(s *healsv1.Signal) {
 		l.dropped++
 		return
 	}
-	l.buf = append(l.buf, buffered{enc, s.GetFingerprint()})
-	l.perPrint[s.GetFingerprint()]++
+	b := bufferedOf(s, enc)
+	l.buf = append(l.buf, b)
+	l.count(b)
 	l.trim()
 }
 
@@ -421,16 +431,25 @@ func (l *Link) trim() {
 }
 
 // evict drops the oldest signal of the fingerprint with the most signals
-// buffered (of those tied, the one whose oldest is oldest), so a flood of
-// one signal, however it is caused, pushes out its own repeats and not the
-// other incidents waiting to be sent. Callers hold mu.
+// buffered (of those tied, the one whose oldest is oldest), within the kind
+// and source with the most signals buffered (likewise), so a flood of one
+// signal, however it is caused, pushes out its own repeats and not the other
+// incidents waiting to be sent; a flood whose subject varies (a client's
+// input in it, say) pushes out signals of its own kind and source only.
+// Callers hold mu.
 func (l *Link) evict() {
 	most := 0
-	for _, n := range l.perPrint {
+	for _, n := range l.perSource {
 		most = max(most, n)
 	}
+	src, top := "", 0
+	for _, b := range l.buf {
+		if l.perSource[b.src] == most && (src == "" || b.src == src) {
+			src, top = b.src, max(top, l.perPrint[b.fp])
+		}
+	}
 	for i, b := range l.buf {
-		if l.perPrint[b.fp] == most {
+		if b.src == src && l.perPrint[b.fp] == top {
 			l.forget(b)
 			l.buf = append(l.buf[:i], l.buf[i+1:]...)
 			return
@@ -438,10 +457,19 @@ func (l *Link) evict() {
 	}
 }
 
+// count counts a signal put in the buffer. Callers hold mu.
+func (l *Link) count(b buffered) {
+	l.perPrint[b.fp]++
+	l.perSource[b.src]++
+}
+
 // forget uncounts a signal taken from the buffer. Callers hold mu.
 func (l *Link) forget(b buffered) {
 	if l.perPrint[b.fp]--; l.perPrint[b.fp] <= 0 {
 		delete(l.perPrint, b.fp)
+	}
+	if l.perSource[b.src]--; l.perSource[b.src] <= 0 {
+		delete(l.perSource, b.src)
 	}
 }
 
@@ -821,7 +849,7 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 	back := make([]buffered, 0, len(batch))
 	for _, s := range batch {
 		if b, err := proto.Marshal(s); err == nil {
-			back = append(back, buffered{b, s.GetFingerprint()})
+			back = append(back, bufferedOf(s, b))
 		} else {
 			dropped++
 		}
@@ -829,7 +857,7 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, b := range back {
-		l.perPrint[b.fp]++
+		l.count(b)
 	}
 	l.buf = append(back, l.buf...)
 	l.dropped += dropped

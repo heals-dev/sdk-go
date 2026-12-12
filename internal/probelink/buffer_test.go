@@ -61,4 +61,30 @@ func TestDistinctSignalsAreDroppedOldestFirst(t *testing.T) {
 	}
 }
 
+// A flood whose subject varies (each signal its own fingerprint) pushes out
+// signals of its own kind and source, not other incidents waiting.
+func TestAFloodWithVaryingSubjectsDoesNotEvictOthers(t *testing.T) {
+	l := New(Config{Addr: "x", Patient: "checkout", MaxBuffer: 10, Log: quiet()})
+	sig := func(id, kind, source string) *healsv1.Signal {
+		return &healsv1.Signal{Id: id, Patient: "checkout", Type: kind, Source: source, Fingerprint: id}
+	}
+	l.Enqueue(sig("critical", "heals.signal.crash", "payments"))
+	l.Enqueue(sig("other", "heals.signal.error", "orders"))
+	l.Enqueue(sig("same-source", "heals.signal.error", "api"))
+	for i := range 100 {
+		l.Enqueue(sig(fmt.Sprint("noise-", i), "heals.signal.crash", "api"))
+	}
+	if st := l.Stats(); st.Buffered != 10 || st.Dropped != 93 {
+		t.Fatalf("buffered %d, dropped %d", st.Buffered, st.Dropped)
+	}
+	got := ids(must(l.take(100)))
+	want := []string{"critical", "other", "same-source", "noise-93", "noise-94", "noise-95", "noise-96", "noise-97", "noise-98", "noise-99"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("kept %v, want %v", got, want)
+	}
+	if len(l.perPrint) != 0 || len(l.perSource) != 0 {
+		t.Fatalf("counts left after the buffer emptied: %v %v", l.perPrint, l.perSource)
+	}
+}
+
 func must(batch []*healsv1.Signal, _ uint64) []*healsv1.Signal { return batch }
