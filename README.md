@@ -54,7 +54,7 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   path gone silent is noticed before unacknowledged signals are given up; and a message from the healer may be at most 64 KiB (a
   treatment step needs a few KiB), which bounds what decoding one can
   allocate. More than 1000 messages from the healer within a minute
-  (`MaxHealerMessagesPerMinute`) end the session, and the probe waits the
+  end the session, and the probe waits the
   maximum backoff before it reconnects; a step refused before its signature
   is checked has only its treatment id and step index read from its payload,
   never its params. Strings from the healer are logged quoted and cut to 200 bytes.
@@ -71,8 +71,12 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   batches are kept encoded, so what they hold in memory is bounded by those
   sizes, whatever the data decodes to. A batch is sent at most 5 times: one the
   healer never acknowledges is then given up and counted as dropped, so it
-  can't hold up the link; a reconnect counts only for the oldest pending
-  batch, so the ones behind it are not given up with it. One flush sends at most the signals buffered when
+  can't hold up the link. Every send counts: after a reconnect only the
+  oldest pending batch goes at once, and the ones behind it follow once the
+  healer has acknowledged it, so they are not sent, or given up, with one
+  the healer can't take. The reconnect backoff starts over only after a
+  session stayed up 10 s: a healer that ends each session
+  soon after its Welcome gets a probe that backs off to the maximum. One flush sends at most the signals buffered when
   it started, and treatment results go out first, so a flood of signals
   can't hold back results or heartbeats.
 - **Signal data** is JSON-like and nests at most 16 levels (`MaxDataDepth`;

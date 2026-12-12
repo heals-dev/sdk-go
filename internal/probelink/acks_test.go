@@ -257,18 +257,27 @@ func (s *sink) Send(m *healsv1.ProbeMessage) error {
 	return nil
 }
 
-// After each reconnect only the oldest pending batch uses up a send: the
-// batches behind one the healer can't take are not given up with it.
-func TestOnlyTheOldestBatchUsesUpItsSendsOnReconnect(t *testing.T) {
+// After each reconnect only the oldest pending batch is sent, and uses up a
+// send: the batches behind one the healer can't take are neither sent nor
+// given up with it. Once it is given up, the next is the oldest.
+func TestOnlyTheOldestBatchIsSentOnReconnect(t *testing.T) {
 	l := New(testConfig("unused"))
 	l.cfg.Log = quiet()
 	l.acks = true
 	for _, id := range []string{"a", "b", "c"} {
 		l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{sig(id)}})
 	}
-	for range MaxBatchSends {
-		if err := l.resendPending(&sink{}); err != nil {
+	for i := range MaxBatchSends {
+		s := &sink{}
+		if err := l.resendPending(s); err != nil {
 			t.Fatal(err)
+		}
+		want := uint64(1)
+		if i == MaxBatchSends-1 { // batch 1 has had its sends
+			want = 2
+		}
+		if len(s.sent) != 1 || s.sent[0].GetBatchId() != want {
+			t.Fatalf("reconnect %d sent %v, want batch %d alone", i, s.sent, want)
 		}
 	}
 	l.mu.Lock()
@@ -276,7 +285,61 @@ func TestOnlyTheOldestBatchUsesUpItsSendsOnReconnect(t *testing.T) {
 	if _, ok := l.pending[1]; ok {
 		t.Fatal("the oldest batch was never given up")
 	}
-	if len(l.pending) != 2 || l.sends[2] != 1 || l.sends[3] != 1 {
-		t.Fatalf("pending %d, sends %v: the batches behind the oldest used up their sends", len(l.pending), l.sends)
+	if len(l.pending) != 2 || l.sends[2] != 2 || l.sends[3] != 1 {
+		t.Fatalf("pending %d, sends %v", len(l.pending), l.sends)
 	}
+}
+
+// The batches held behind the oldest go once it is acknowledged, each send
+// counted, so no batch is sent more than MaxBatchSends times.
+func TestHeldBatchesGoOnceTheOldestIsAcknowledged(t *testing.T) {
+	l := New(testConfig("unused"))
+	l.cfg.Log = quiet()
+	l.acks = true
+	for _, id := range []string{"a", "b", "c"} {
+		l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{sig(id)}})
+	}
+	if err := l.resendPending(&sink{}); err != nil {
+		t.Fatal(err)
+	}
+	s := &sink{}
+	if err := l.resendRetries(s); err != nil || len(s.sent) != 0 {
+		t.Fatalf("sent %v before the oldest was acknowledged (%v)", s.sent, err)
+	}
+	l.ack(&healsv1.BatchAck{BatchId: 1})
+	select {
+	case <-l.released:
+	default:
+		t.Fatal("the main loop was not woken")
+	}
+	if err := l.resendRetries(s); err != nil || len(s.sent) != 2 || s.sent[0].GetBatchId() != 2 || s.sent[1].GetBatchId() != 3 {
+		t.Fatalf("after the ack sent %v (%v)", s.sent, err)
+	}
+	if l.sends[2] != 2 || l.sends[3] != 2 {
+		t.Fatalf("sends %v: each resend counts", l.sends)
+	}
+}
+
+// End to end: after a reconnect the oldest pending batch goes first, and the
+// ones behind it follow once it is acknowledged.
+func TestPendingBatchesFollowTheOldestAfterAReconnect(t *testing.T) {
+	h, addr, stop := startAckHealer(t, "", "silent")
+	l := runLink(t, testConfig(addr))
+	waitStatus(t, l, "ready")
+	for _, id := range []string{"a", "b", "c"} {
+		l.Enqueue(sig(id))
+		nextBatch(t, h)
+	}
+	waitPending(t, l, 3)
+	stop()
+	waitStatus(t, l, "disconnected")
+	h2, _, _ := startAckHealer(t, addr, "ack")
+	var got []uint64
+	for range 3 {
+		got = append(got, nextBatch(t, h2).GetBatchId())
+	}
+	if got[0] != 1 || got[1] != 2 || got[2] != 3 {
+		t.Fatalf("resent %v, want 1 then 2 and 3", got)
+	}
+	waitPending(t, l, 0)
 }

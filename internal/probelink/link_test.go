@@ -263,10 +263,8 @@ func (h *flakyHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessa
 	return nil
 }
 
-// A session that got its Welcome starts the backoff over: a link that keeps
-// being cut after a healthy start reconnects at the minimum backoff, not at
-// the maximum it doubled to.
-func TestBackoffStartsOverAfterAWelcome(t *testing.T) {
+func serveFlaky(t *testing.T) (*flakyHealer, Config) {
+	t.Helper()
 	h := &flakyHealer{}
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -276,15 +274,42 @@ func TestBackoffStartsOverAfterAWelcome(t *testing.T) {
 	healsv1.RegisterProbeLinkServer(srv, h)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
-
 	cfg := testConfig(lis.Addr().String())
 	cfg.MinBackoff, cfg.MaxBackoff = 20*time.Millisecond, 5*time.Second
+	return h, cfg
+}
+
+// A healer that ends every session right after Welcome gets a probe that
+// backs off further each time, not one that reconnects at the minimum: a
+// Welcome alone doesn't start the backoff over.
+func TestSessionsEndedAfterWelcomeBackOff(t *testing.T) {
+	h, cfg := serveFlaky(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go New(cfg).Run(ctx)
 	time.Sleep(2 * time.Second)
-	// Doubling from 20 ms without a reset allows about 7 sessions in 2 s.
-	if n := h.sessions.Load(); n < 15 {
-		t.Fatalf("%d sessions in 2 s: the backoff kept doubling after healthy sessions", n)
+	// Waits of 20, 40, ... 1280 ms (at least) allow 7 sessions in 2 s.
+	if n := h.sessions.Load(); n > 7 {
+		t.Fatalf("%d sessions in 2 s: the backoff started over after sessions cut at Welcome", n)
+	}
+}
+
+// A session that stayed up StableSession after its Welcome starts the
+// backoff over: a link cut after a healthy run reconnects at the minimum,
+// not at the maximum it doubled to.
+func TestBackoffStartsOverAfterAStableSession(t *testing.T) {
+	h, cfg := serveFlaky(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l := New(cfg)
+	l.stableAfter = 0 // every session counts as stable
+	go l.Run(ctx)
+	// Without the reset, 10 sessions take at least 20 ms * (2^9 - 1), 10 s.
+	deadline := time.Now().Add(5 * time.Second)
+	for h.sessions.Load() < 10 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d sessions in 5 s: the backoff kept doubling after stable sessions", h.sessions.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

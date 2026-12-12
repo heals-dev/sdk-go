@@ -12,9 +12,10 @@
 // past it the oldest is given up and reported as dropped. A batch is sent at
 // most MaxBatchSends times: one the healer never acknowledges (it can't
 // store it, and ends the stream instead) is then given up and reported as
-// dropped too, so it can't hold up the link. A reconnect counts only for the
-// oldest pending batch, the one the healer stopped at; those behind it keep
-// their sends. They live in memory, so a restart of the operator loses them.
+// dropped too, so it can't hold up the link. Every send counts: after a
+// reconnect only the oldest pending batch goes at once, the one the healer
+// stopped at, and those behind it go once the healer has acknowledged it, so
+// a batch that ends the stream uses up only its own sends. They live in memory, so a restart of the operator loses them.
 //
 // Fairness: one flush sends at most the signals buffered when it started,
 // and treatment results go out first, before and between batches, so a
@@ -112,6 +113,13 @@ const MaxTreatments = 4
 // signing key) can't keep the service busy reading and refusing.
 const MaxHealerMessagesPerMinute = 1000
 
+// StableSession is how long a session must stay up after its Welcome for
+// the reconnect backoff to start over at MinBackoff. A healer that ends each
+// session soon after Welcome (it can't take a batch, it is overloaded) so
+// gets a probe that backs off to MaxBackoff, not one that reconnects, and
+// sends its pending batches, twice a second.
+const StableSession = 10 * time.Second
+
 // errFlooded ends a session whose healer sent more than
 // MaxHealerMessagesPerMinute.
 var errFlooded = errors.New("the healer sent too many messages")
@@ -170,6 +178,12 @@ type Link struct {
 	pending   map[uint64]kept
 	resend    map[uint64]bool
 	sends     map[uint64]int // how many times each pending batch was sent
+	// held are the pending batches behind the oldest after a reconnect:
+	// they are sent (as retries) once heldFor, the oldest, is acknowledged
+	// or given up; released wakes the session's main loop for them.
+	held     []uint64
+	heldFor  uint64
+	released chan struct{}
 	// givenUp holds the batches given up under mu, logged once it is released
 	// (logGivenUp): the application's log handler may report signals, and
 	// Enqueue takes mu.
@@ -182,9 +196,11 @@ type Link struct {
 	refusedUnsent atomic.Uint64
 	refused       atomic.Uint64
 
-	// welcomed is set by a session that got its Welcome; only Run's
-	// goroutine reads or writes it.
-	welcomed bool
+	// welcomed is when a session got its Welcome (zero if it didn't); only
+	// Run's goroutine reads or writes it. stableAfter is how long a session
+	// must have lasted from then to start the backoff over (StableSession).
+	welcomed    time.Time
+	stableAfter time.Duration
 	// unconfirmed is the current session's results sent but not yet known
 	// to have been read; only Run's goroutine uses it (heard aside).
 	unconfirmed *unconfirmed
@@ -313,7 +329,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: StableSession}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
@@ -363,16 +379,17 @@ func (l *Link) Stats() Stats {
 func (l *Link) Run(ctx context.Context) {
 	backoff := l.cfg.MinBackoff
 	for ctx.Err() == nil {
-		l.welcomed = false
+		l.welcomed = time.Time{}
 		err := l.session(ctx)
 		l.setStatus("disconnected", "")
 		if ctx.Err() != nil {
 			return
 		}
-		// A session that got as far as Welcome starts the backoff over, so a
-		// link that was healthy reconnects at once, however many times it
-		// has reconnected before.
-		if l.welcomed {
+		// A session that stayed up StableSession after its Welcome starts the
+		// backoff over, so a link that was healthy reconnects at once, however
+		// many times it has reconnected before; one ended soon after Welcome
+		// backs off further.
+		if !l.welcomed.IsZero() && time.Since(l.welcomed) >= l.stableAfter {
 			backoff = l.cfg.MinBackoff
 		}
 		wait := backoff
@@ -450,7 +467,7 @@ func (l *Link) session(ctx context.Context) error {
 		return fmt.Errorf("welcome session %q is not for this connection", session)
 	}
 	l.setStatus("ready", session)
-	l.welcomed = true
+	l.welcomed = time.Now()
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
 	l.mu.Unlock()
@@ -535,6 +552,10 @@ func (l *Link) session(ctx context.Context) error {
 		case err := <-recvErr:
 			return err
 		case <-results.ready:
+		case <-l.released:
+			if err := l.resendRetries(out); err != nil {
+				return err
+			}
 		case <-beat.C:
 			if quiet := time.Since(time.Unix(0, heard.Load())); quiet > IdleHeartbeats*hb {
 				return fmt.Errorf("nothing from the healer for %s", quiet.Round(time.Second))
@@ -942,6 +963,24 @@ func (l *Link) giveUp(id uint64) {
 	delete(l.sends, id)
 	l.dropped += uint64(gone.signals) + gone.dropped
 	l.givenUp = append(l.givenUp, givenUp{id, gone.signals, sends})
+	if id == l.heldFor {
+		l.release()
+	}
+}
+
+// release queues the batches held behind heldFor to be sent, and wakes the
+// session's main loop for them. Callers hold mu.
+func (l *Link) release() {
+	for _, id := range l.held {
+		if _, ok := l.pending[id]; ok {
+			l.resend[id] = true
+		}
+	}
+	l.held, l.heldFor = nil, 0
+	select {
+	case l.released <- struct{}{}:
+	default:
+	}
 }
 
 // logGivenUp logs the batches given up. Callers must not hold mu: the log
@@ -980,6 +1019,9 @@ func (l *Link) ack(a *healsv1.BatchAck) {
 	delete(l.pending, a.GetBatchId())
 	delete(l.resend, a.GetBatchId())
 	delete(l.sends, a.GetBatchId())
+	if a.GetBatchId() == l.heldFor {
+		l.release()
+	}
 }
 
 // pendingIDs, oldest first. Callers hold mu.
@@ -992,30 +1034,41 @@ func (l *Link) pendingIDs() []uint64 {
 	return ids
 }
 
-// resendPending sends every pending batch again after Welcome. A healer that
-// no longer acknowledges gets them once, without ids. Only the oldest is
-// counted as sent again: the healer takes batches in order, so when one ends
-// the stream it is the oldest unacknowledged, and the batches behind it,
-// never taken, must not use up their sends with it.
+// resendPending sends pending batches again after Welcome. A healer that
+// no longer acknowledges gets them all once, without ids. One that does gets
+// only the oldest now (one more send, or given up past MaxBatchSends, and
+// then the next is the oldest): the healer takes batches in order, so when
+// one ends the stream it is the oldest unacknowledged. The batches behind it
+// are held, and sent once it is acknowledged (see release), each send
+// counted: none is sent, or uses up a send, on a session that ends at the
+// oldest.
 func (l *Link) resendPending(stream linkStream) error {
 	l.mu.Lock()
 	defer l.logGivenUp()
 	var batches []kept
-	counted := false
-	for _, id := range l.pendingIDs() {
-		if l.acks && !counted {
-			counted = true
-			if !l.again(id) {
-				continue
-			}
-		}
-		batches = append(batches, l.pending[id])
-	}
+	l.resend = map[uint64]bool{}
+	l.held, l.heldFor = nil, 0
+	ids := l.pendingIDs()
 	noIDs := !l.acks
 	if noIDs {
+		for _, id := range ids {
+			batches = append(batches, l.pending[id])
+		}
 		l.pending, l.sends = map[uint64]kept{}, map[uint64]int{}
+	} else {
+		for i, id := range ids {
+			if l.again(id) {
+				batches = append(batches, l.pending[id])
+				l.held, l.heldFor = ids[i+1:], id
+				break
+			}
+		}
 	}
-	l.resend = map[uint64]bool{}
+	// A wake-up left from an earlier session is spent: nothing is released.
+	select {
+	case <-l.released:
+	default:
+	}
 	l.mu.Unlock()
 	return send(stream, batches, noIDs)
 }
@@ -1023,13 +1076,21 @@ func (l *Link) resendPending(stream linkStream) error {
 func (l *Link) resendRetries(stream linkStream) error {
 	l.mu.Lock()
 	defer l.logGivenUp()
-	var batches []kept
+	var due []uint64
 	for _, id := range l.pendingIDs() {
-		if l.resend[id] && l.again(id) {
+		if l.resend[id] {
+			due = append(due, id)
+		}
+	}
+	// Cleared first: a batch given up below may release those held behind
+	// it into resend, for the next round.
+	l.resend = map[uint64]bool{}
+	var batches []kept
+	for _, id := range due {
+		if l.again(id) {
 			batches = append(batches, l.pending[id])
 		}
 	}
-	l.resend = map[uint64]bool{}
 	l.mu.Unlock()
 	return send(stream, batches, false)
 }
