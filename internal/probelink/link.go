@@ -140,6 +140,10 @@ type Link struct {
 	pending   map[uint64]*healsv1.SignalBatch
 	resend    map[uint64]bool
 	sends     map[uint64]int // how many times each pending batch was sent
+	// givenUp holds the batches given up under mu, logged once it is released
+	// (logGivenUp): the application's log handler may report signals, and
+	// Enqueue takes mu.
+	givenUp []givenUp
 
 	// slots holds one token for each treatment step running (MaxTreatments).
 	slots chan struct{}
@@ -685,6 +689,7 @@ func acknowledges(version string) bool {
 // healer acknowledges. Past MaxPending the oldest is given up; its signals
 // are reported as dropped in a later batch.
 func (l *Link) keep(b *healsv1.SignalBatch) bool {
+	defer l.logGivenUp() // after mu is released
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// A batch that only reports dropped signals is sent once, without an id,
@@ -703,8 +708,14 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 	return true
 }
 
+type givenUp struct {
+	batch   uint64
+	signals int
+	sends   int
+}
+
 // giveUp drops a pending batch and counts its signals as dropped. Callers
-// hold mu.
+// hold mu, and call logGivenUp after releasing it.
 func (l *Link) giveUp(id uint64) {
 	gone := l.pending[id]
 	delete(l.pending, id)
@@ -712,7 +723,19 @@ func (l *Link) giveUp(id uint64) {
 	sends := l.sends[id]
 	delete(l.sends, id)
 	l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
-	l.cfg.Log.Warn("no ack for batch; signals dropped", "patient", l.cfg.Patient, "batch", id, "signals", len(gone.GetSignals()), "sends", sends)
+	l.givenUp = append(l.givenUp, givenUp{id, len(gone.GetSignals()), sends})
+}
+
+// logGivenUp logs the batches given up. Callers must not hold mu: the log
+// handler is the application's, and may report a signal.
+func (l *Link) logGivenUp() {
+	l.mu.Lock()
+	gone := l.givenUp
+	l.givenUp = nil
+	l.mu.Unlock()
+	for _, g := range gone {
+		l.cfg.Log.Warn("no ack for batch; signals dropped", "patient", l.cfg.Patient, "batch", g.batch, "signals", g.signals, "sends", g.sends)
+	}
 }
 
 // again counts one more send of a pending batch; false (and the batch given
@@ -755,6 +778,7 @@ func (l *Link) pendingIDs() []uint64 {
 // no longer acknowledges gets them once, without ids.
 func (l *Link) resendPending(stream linkStream) error {
 	l.mu.Lock()
+	defer l.logGivenUp()
 	var batches []*healsv1.SignalBatch
 	for _, id := range l.pendingIDs() {
 		b := l.pending[id]
@@ -775,6 +799,7 @@ func (l *Link) resendPending(stream linkStream) error {
 
 func (l *Link) resendRetries(stream linkStream) error {
 	l.mu.Lock()
+	defer l.logGivenUp()
 	var batches []*healsv1.SignalBatch
 	for _, id := range l.pendingIDs() {
 		if l.resend[id] && l.again(id) {

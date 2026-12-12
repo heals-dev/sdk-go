@@ -2,6 +2,7 @@ package probelink
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -203,5 +204,44 @@ func TestOldHealerGetsNoIdsAndNothingIsKept(t *testing.T) {
 	b := next(t, f, isBatch).GetSignals()
 	if b.GetBatchId() != 0 || l.Stats().Pending != 0 {
 		t.Fatalf("batch id %d, pending %d; want 0 and 0", b.GetBatchId(), l.Stats().Pending)
+	}
+}
+
+// reporting is a log handler that reports each record as a signal, as an
+// application might.
+type reporting struct{ l *Link }
+
+func (r *reporting) Enabled(context.Context, slog.Level) bool { return true }
+func (r *reporting) WithAttrs([]slog.Attr) slog.Handler       { return r }
+func (r *reporting) WithGroup(string) slog.Handler            { return r }
+func (r *reporting) Handle(_ context.Context, rec slog.Record) error {
+	r.l.Enqueue(sig("log: " + rec.Message))
+	return nil
+}
+
+// Giving up a batch logs after the link's lock is released: a log handler
+// that reports signals doesn't deadlock the link.
+func TestGivingUpABatchLogsOutsideTheLock(t *testing.T) {
+	cfg := testConfig("unused")
+	cfg.MaxPending = 1
+	l := New(cfg)
+	l.cfg.Log = slog.New(&reporting{l})
+	l.acks = true
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{sig("a")}})
+		l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{sig("b")}})
+		for range MaxBatchSends {
+			l.resendPending(failStream{})
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("giving up a batch deadlocked on a log handler that reports signals")
+	}
+	if l.Stats().Buffered < 2 {
+		t.Fatalf("the log lines weren't reported: %+v", l.Stats())
 	}
 }
