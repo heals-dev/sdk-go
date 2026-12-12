@@ -443,9 +443,12 @@ func (b bounded) Send(m *healsv1.ProbeMessage) error {
 }
 
 // sendResults sends every queued treatment result. One whose send fails
-// may or may not have reached the healer: it is logged, not handed on.
+// may or may not have reached the healer: it is logged, not handed on. The
+// ones after it, taken with it or queued since, never went out: they are
+// handed on as undelivered, so each frees its slot.
 func (l *Link) sendResults(stream linkStream, box *outbox) error {
-	for _, it := range box.take() {
+	items := box.take()
+	for i, it := range items {
 		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: it.res}}
 		err := stream.Send(msg)
 		it.done()
@@ -453,7 +456,7 @@ func (l *Link) sendResults(stream linkStream, box *outbox) error {
 			if ran(it.res) {
 				l.cfg.Log.Warn("heals: treatment result may not have reached the healer", resultAttrs(l.cfg.Patient, it.res)...)
 			}
-			for _, rest := range box.take() {
+			for _, rest := range append(items[i+1:], box.take()...) {
 				go l.undelivered(rest)
 			}
 			return err

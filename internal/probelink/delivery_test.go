@@ -2,6 +2,7 @@ package probelink
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -203,5 +204,43 @@ func TestQueuedResultsAreUndeliveredWhenTheSessionEnds(t *testing.T) {
 	l.undelivered(queued{res: busy(&healsv1.SignedEnvelope{}), done: func() {}})
 	if len(got) != 1 {
 		t.Fatal("a refusal was handed on")
+	}
+}
+
+// failStream fails every send.
+type failStream struct{ linkStream }
+
+func (failStream) Send(*healsv1.ProbeMessage) error { return errors.New("stream gone") }
+
+// When a result's send fails, the results taken with it that were not sent
+// yet are handed on as undelivered, so every slot is freed.
+func TestAFailedResultSendHandsOnTheRest(t *testing.T) {
+	l := New(testConfig("unused"))
+	var mu sync.Mutex
+	var got []string
+	l.cfg.Undelivered = func(r *healsv1.TreatmentResult) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, r.GetTreatmentId())
+	}
+	box := newOutbox()
+	var freed atomic.Int32
+	for _, id := range []string{"a", "b", "c"} {
+		box.put(queued{res: &healsv1.TreatmentResult{TreatmentId: id, Outcome: healsv1.Outcome_OUTCOME_APPLIED}, done: func() { freed.Add(1) }})
+	}
+	if err := l.sendResults(failStream{}, box); err == nil {
+		t.Fatal("a failed send was not an error")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for freed.Load() != 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("freed %d of 3 slots", freed.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("undelivered %v, want b and c", got)
 	}
 }
