@@ -191,7 +191,8 @@ func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 // CA has revoked: crlFile (PEM or DER, signed by the CA that issued the
 // healer's certificate) is read again on every connection, and one that
 // can't be read or trusted, or is past its next update, fails the
-// connection.
+// connection. The file may hold more CRLs (PEM blocks): an intermediate CA
+// in the healer's chain is refused when its issuer's CRL there lists it.
 func ClientTLSWithCRL(certFile, keyFile, caFile, crlFile string) (*tls.Config, error) {
 	return link.ClientTLSWithCRL(certFile, keyFile, caFile, crlFile)
 }

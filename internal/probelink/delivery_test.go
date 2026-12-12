@@ -3,6 +3,8 @@ package probelink
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -270,5 +272,88 @@ func TestAFailedResultSendKeepsTheRestForTheSessionEnd(t *testing.T) {
 	}
 	if strings.Join(ids, ",") != "b,c,d" {
 		t.Fatalf("left for the session end: %v, want b, c, d", ids)
+	}
+}
+
+// slowHealer welcomes the probe without acks, answers heartbeats, and takes
+// each batch slowly, recording the order of what it reads.
+type slowHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	mu   sync.Mutex
+	seen []string
+}
+
+func (h *slowHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		switch {
+		case msg.GetHello() != nil:
+			w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-slow"), MaxBatchSize: 1, HeartbeatSeconds: 1}
+			if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}); err != nil {
+				return err
+			}
+		case msg.GetHeartbeat() != nil:
+			h.record("heartbeat")
+			if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{}}}); err != nil {
+				return err
+			}
+		case msg.GetSignals() != nil:
+			h.record("batch")
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+}
+
+func (h *slowHealer) record(s string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seen = append(h.seen, s)
+}
+
+// A flush that takes longer than the heartbeat interval (a healer that reads
+// slowly) sends a heartbeat between its batches when one is due, not after
+// the last.
+func TestALongFlushDoesNotHoldBackHeartbeats(t *testing.T) {
+	h := &slowHealer{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(grpc.InitialWindowSize(1<<16), grpc.InitialConnWindowSize(1<<16))
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	const n = 20 // about 3 s for the healer to read, at 150 ms a batch
+	l := New(testConfig(lis.Addr().String()))
+	for i := range n {
+		l.Enqueue(&healsv1.Signal{Id: fmt.Sprint(i), Patient: "checkout", Subject: strings.Repeat("x", 50<<10)})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go l.Run(ctx)
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		h.mu.Lock()
+		seen := append([]string(nil), h.seen...)
+		h.mu.Unlock()
+		batches := 0
+		for _, s := range seen {
+			if s == "heartbeat" {
+				if batches == n {
+					t.Fatalf("the first heartbeat came after all %d batches", n)
+				}
+				return
+			}
+			batches++
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no heartbeat: %v", seen)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -22,7 +22,8 @@
 // a batch that ends the stream uses up only its own sends. They live in memory, so a restart of the operator loses them.
 //
 // Fairness: one flush sends at most the signals buffered when it started,
-// and treatment results go out first, before and between batches, so a
+// and treatment results go out first, before and between batches (of a
+// flush or a resend), with a heartbeat between them when one is due, so a
 // flood of signals can't hold back results, heartbeats or retries.
 //
 // Treatment results: a result goes out on the session its step arrived on,
@@ -131,7 +132,10 @@ const MaxTreatments = 4
 // doesn't start it over. A healer sends a
 // heartbeat answer, an ack for each batch and its treatment steps, far fewer;
 // a flood (a compromised healer, or a holder of its TLS identity without the
-// signing key) can't keep the service busy reading and refusing.
+// signing key) can't keep the service busy reading and refusing. An ack that
+// answers a send of a pending batch, the first since that send, is not
+// counted: the probe's own sends set how many of those come (a flood of
+// signals sends many batches), and each costs the probe one map lookup.
 const MaxHealerMessagesPerMinute = 1000
 
 // MaxSessionAge bounds how long one session lasts: the healer's certificate
@@ -667,7 +671,11 @@ func (l *Link) session(ctx context.Context) (err error) {
 				return
 			}
 			now := time.Now()
-			if !l.inbound.counted(now) {
+			// An ack that answers a batch the probe sent is not counted
+			// (see MaxHealerMessagesPerMinute): a flood of signals must not
+			// end an honest healer's session.
+			a := m.GetBatchAck()
+			if !(a != nil && l.ack(a)) && !l.inbound.counted(now) {
 				l.cfg.Log.Warn("heals: the healer sent too many messages; ending the session", "patient", l.cfg.Patient, "max_per_minute", MaxHealerMessagesPerMinute)
 				recvErr <- errFlooded
 				return
@@ -675,9 +683,6 @@ func (l *Link) session(ctx context.Context) (err error) {
 			heard.Store(now.UnixNano())
 			if m.GetHeartbeat() != nil {
 				conf.heard.Add(1)
-			}
-			if a := m.GetBatchAck(); a != nil {
-				l.ack(a)
 			}
 			if req := m.GetTreatment(); req != nil {
 				l.dispatch(sctx, session, req.GetEnvelope(), results)
@@ -689,6 +694,30 @@ func (l *Link) session(ctx context.Context) (err error) {
 	defer flush.Stop()
 	beat := time.NewTicker(hb)
 	defer beat.Stop()
+	heartbeat := func() error {
+		if quiet := time.Since(time.Unix(0, heard.Load())); quiet > IdleHeartbeats*hb {
+			return fmt.Errorf("nothing from the healer for %s", quiet.Round(time.Second))
+		}
+		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{At: timestamppb.Now()}}}
+		if err := out.Send(msg); err != nil {
+			return err
+		}
+		conf.beats++
+		return nil
+	}
+	// Between the batches of a flush or a resend: the queued results, and a
+	// heartbeat when one is due, so neither waits for a long run of batches.
+	between := func() error {
+		if err := l.sendResults(out, results); err != nil {
+			return err
+		}
+		select {
+		case <-beat.C:
+			return heartbeat()
+		default:
+			return nil
+		}
+	}
 	age := time.NewTimer(l.maxAge - time.Duration(rand.Int64N(int64(l.maxAge)/10+1)))
 	defer age.Stop()
 	aged := false
@@ -714,23 +743,18 @@ func (l *Link) session(ctx context.Context) (err error) {
 			return err
 		case <-results.ready:
 		case <-l.released:
-			if err := l.resendRetries(out); err != nil {
+			if err := l.resendRetries(out, between); err != nil {
 				return err
 			}
 		case <-beat.C:
-			if quiet := time.Since(time.Unix(0, heard.Load())); quiet > IdleHeartbeats*hb {
-				return fmt.Errorf("nothing from the healer for %s", quiet.Round(time.Second))
-			}
-			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{At: timestamppb.Now()}}}
-			if err := out.Send(msg); err != nil {
+			if err := heartbeat(); err != nil {
 				return err
 			}
-			conf.beats++
-			if err := l.resendRetries(out); err != nil {
+			if err := l.resendRetries(out, between); err != nil {
 				return err
 			}
 		case <-flush.C:
-			if err := l.flush(out, maxBatch, func() error { return l.sendResults(out, results) }); err != nil {
+			if err := l.flush(out, maxBatch, between); err != nil {
 				return err
 			}
 		}
@@ -788,7 +812,8 @@ func (l *Link) sendResults(stream linkStream, box *outbox) error {
 
 // flush sends what is buffered, in batches: at most the signals buffered
 // when it started, so a steady flood can't keep it from returning, and
-// between batches whatever between sends (the queued results). While
+// between batches whatever between sends (the queued results, and a due
+// heartbeat). While
 // MaxPending batches wait for an ack it sends none (see the package doc).
 func (l *Link) flush(stream linkStream, maxBatch int, between func() error) error {
 	l.mu.Lock()
@@ -1104,7 +1129,7 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 		b.BatchId = 0
 		return false
 	}
-	l.pending[b.BatchId] = kept{enc: enc, signals: len(b.GetSignals()), dropped: b.GetDropped()}
+	l.pending[b.BatchId] = kept{enc: enc, signals: len(b.GetSignals()), dropped: b.GetDropped(), asked: true}
 	l.sends[b.BatchId] = 1
 	if len(l.pending) > l.cfg.MaxPending {
 		l.giveUp(l.pendingIDs()[0])
@@ -1112,11 +1137,14 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 	return true
 }
 
-// kept is a pending batch, encoded with its id.
+// kept is a pending batch, encoded with its id. asked is set by each send
+// and cleared by the first ack after it: that ack answers the send, and is
+// not counted against MaxHealerMessagesPerMinute.
 type kept struct {
 	enc     []byte
 	signals int
 	dropped uint64
+	asked   bool
 }
 
 // batch decodes a pending batch.
@@ -1182,18 +1210,28 @@ func (l *Link) again(id uint64) bool {
 		return false
 	}
 	l.sends[id]++
+	k := l.pending[id]
+	k.asked = true
+	l.pending[id] = k
 	return true
 }
 
-func (l *Link) ack(a *healsv1.BatchAck) {
+// ack takes a BatchAck. It reports whether the ack answers a send of a
+// pending batch, the first ack since that send: the probe's sends bound how
+// many such acks come, so they are not counted as the healer's messages.
+func (l *Link) ack(a *healsv1.BatchAck) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, ok := l.pending[a.GetBatchId()]; !ok {
-		return
+	k, ok := l.pending[a.GetBatchId()]
+	if !ok {
+		return false
 	}
 	if a.GetRetry() {
 		l.resend[a.GetBatchId()] = true
-		return
+		answered := k.asked
+		k.asked = false
+		l.pending[a.GetBatchId()] = k
+		return answered
 	}
 	delete(l.pending, a.GetBatchId())
 	delete(l.resend, a.GetBatchId())
@@ -1201,6 +1239,7 @@ func (l *Link) ack(a *healsv1.BatchAck) {
 	if a.GetBatchId() == l.heldFor {
 		l.release()
 	}
+	return k.asked
 }
 
 // pendingIDs, oldest first. Callers hold mu.
@@ -1249,10 +1288,14 @@ func (l *Link) resendPending(stream linkStream) error {
 	default:
 	}
 	l.mu.Unlock()
-	return send(stream, batches, noIDs)
+	// Nothing to send between them yet: no step of this session has run.
+	return send(stream, batches, noIDs, func() error { return nil })
 }
 
-func (l *Link) resendRetries(stream linkStream) error {
+// resendRetries sends the batches due again (a retry ack's, or those
+// released behind the oldest after a reconnect), and between them whatever
+// between sends, as flush does: up to MaxPending batches can be due at once.
+func (l *Link) resendRetries(stream linkStream, between func() error) error {
 	l.mu.Lock()
 	defer l.logGivenUp()
 	var due []uint64
@@ -1271,13 +1314,18 @@ func (l *Link) resendRetries(stream linkStream) error {
 		}
 	}
 	l.mu.Unlock()
-	return send(stream, batches, false)
+	return send(stream, batches, false, between)
 }
 
 // send sends pending batches, each decoded only as it goes out; with noIDs
-// without their ids.
-func send(stream linkStream, batches []kept, noIDs bool) error {
-	for _, k := range batches {
+// without their ids. Between two batches it calls between.
+func send(stream linkStream, batches []kept, noIDs bool, between func() error) error {
+	for i, k := range batches {
+		if i > 0 {
+			if err := between(); err != nil {
+				return err
+			}
+		}
 		b := k.batch()
 		if noIDs {
 			b.BatchId = 0

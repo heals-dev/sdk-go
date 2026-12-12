@@ -483,3 +483,78 @@ func TestTheLinkNeverResumesATLSSession(t *testing.T) {
 		}
 	}
 }
+
+// intermediate issues an intermediate CA under ca, with this serial.
+func (ca *testCA) intermediate(t *testing.T, serial int64) *testCA {
+	t.Helper()
+	key, sig := newKey(t, ca.alg)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "heals test intermediate"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		SignatureAlgorithm: sig,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, key.Public(), ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	return &testCA{cert: cert, key: key, alg: ca.alg, dir: ca.dir}
+}
+
+// With an intermediate CA, the CRL file may hold the root's CRL too: an
+// intermediate the root has revoked is refused, though the intermediate's
+// own CRL doesn't list the healer. Without the root's CRL the intermediate
+// is not checked, and the healer is still checked against its issuer's.
+func TestARevokedIntermediateCAIsRefused(t *testing.T) {
+	root := newCA(t)
+	inter := root.intermediate(t, 9)
+	leafFile, _ := inter.leaf(t, "healer", "localhost", HealerID)
+	data, err := os.ReadFile(leafFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(data)
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chains := [][]*x509.Certificate{{leaf, inter.cert, root.cert}}
+	hour := time.Now().Add(time.Hour)
+	file := filepath.Join(root.dir, "current.crl")
+	use := func(paths ...string) {
+		t.Helper()
+		var all []byte
+		for _, p := range paths {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, b...)
+		}
+		if err := os.WriteFile(file, all, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	interCRL := inter.crl(t, "inter.crl", hour, false)
+	use(interCRL, root.crl(t, "root.crl", hour, false))
+	if err := NotRevoked(file, chains, time.Now()); err != nil {
+		t.Fatalf("nothing revoked: %v", err)
+	}
+	use(interCRL)
+	if err := NotRevoked(file, chains, time.Now()); err != nil {
+		t.Fatalf("the intermediate's CRL alone: %v", err)
+	}
+	use(interCRL, root.crl(t, "root-revoked.crl", hour, false, big.NewInt(9)))
+	if err := NotRevoked(file, chains, time.Now()); err == nil || !strings.Contains(err.Error(), "intermediate") {
+		t.Fatalf("an intermediate the root revoked: got %v", err)
+	}
+	use(root.crl(t, "root-only.crl", hour, false))
+	if err := NotRevoked(file, chains, time.Now()); err == nil {
+		t.Fatal("no CRL from the healer's issuer: accepted")
+	}
+	use(inter.crl(t, "inter-revoked.crl", hour, false, leaf.SerialNumber), root.crl(t, "root2.crl", hour, false))
+	if err := NotRevoked(file, chains, time.Now()); err == nil || !strings.Contains(err.Error(), "healer certificate is revoked") {
+		t.Fatalf("a revoked healer: got %v", err)
+	}
+}

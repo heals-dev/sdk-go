@@ -3,6 +3,7 @@ package heals
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -644,6 +645,52 @@ func TestAnUndeliveredStepIsNotRolledBackUnderOneThatStays(t *testing.T) {
 	e.undelivered(x, b)
 	if state != 2 {
 		t.Fatalf("state %v: the forward-only step's effect was undone", state)
+	}
+	if _, kept := e.undo[x.GetUndoRef()]; !kept {
+		t.Fatal("the older step's undo was used up")
+	}
+}
+
+// A remedy that ends with a deadline error (stopped at the context's
+// deadline, or at one of its own) did not finish, and may have changed the
+// state before: an older undelivered step is not rolled back over it.
+func TestAnUndeliveredStepIsNotRolledBackOverAStoppedApply(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := 0.0
+	remedies := map[string]Remedy{
+		"set": {Name: "set", Description: "x",
+			Apply: func(_ context.Context, p map[string]any) (any, error) {
+				was := state
+				state = p["to"].(float64)
+				return was, nil
+			},
+			Rollback: func(_ context.Context, undo any) error { state = undo.(float64); return nil }},
+		"stuck": {Name: "stuck", Description: "x",
+			Apply: func(context.Context, map[string]any) (any, error) {
+				state = 4
+				return nil, fmt.Errorf("calling the service: %w", context.DeadlineExceeded)
+			}},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: time.Second, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	run := func(remedy string, to float64) *healsv1.TreatmentResult {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			s.Remedy = remedy
+			s.Params, _ = structpb.NewStruct(map[string]any{"to": to})
+		}).GetTreatment().GetEnvelope()
+		return e.handle(context.Background(), "checkout", "s", env)
+	}
+	x := run("set", 1)
+	f := run("stuck", 0)
+	if f.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED {
+		t.Fatalf("stuck: %v", f)
+	}
+	e.undelivered(x, f)
+	if state != 4 {
+		t.Fatalf("state %v: the older step was undone over the stopped one", state)
 	}
 	if _, kept := e.undo[x.GetUndoRef()]; !kept {
 		t.Fatal("the older step's undo was used up")

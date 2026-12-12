@@ -48,7 +48,10 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   has revoked is refused too: the CRL (PEM or DER) is read again on every
   connection, must be signed by the CA that issued the healer's certificate
   and not be past its next update, and one that can't be read or trusted
-  fails the connection rather than skipping the check. Keep it fresh on
+  fails the connection rather than skipping the check. The file may hold
+  more CRLs (PEM blocks): each intermediate CA in the healer's chain whose
+  issuer has a CRL there is checked against it, so an intermediate revoked
+  by the CA above it is refused. Keep it fresh on
   disk; `heals.ClientTLS` checks no revocation. The link never resumes a TLS
   session (a resumed handshake would skip these checks), so the healer's
   certificate is checked every time a connection is made, so a session lasts at most an hour
@@ -72,7 +75,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   takes no service config from DNS (TXT records), so whoever answers DNS
   can't change its timeouts, limits or retries. More than 1000 messages from the healer within a minute
   (counted across sessions, so ending one and reconnecting doesn't start
-  the minute over) end the session, and the probe waits the
+  the minute over; the first ack after each send of a batch answers the
+  probe's own send and isn't counted, so a flood of signals can't end an
+  honest healer's session) end the session, and the probe waits the
   maximum backoff before it reconnects; a step refused before its signature
   is checked has only its treatment id and step index read from its payload
   (among its first 32 fields), never its params. Strings from the healer are logged quoted and cut to 200 bytes.
@@ -108,8 +113,10 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   age): a healer that ends each session sooner gets a probe that backs off
   to the maximum, so it reconnects no more often than once per
   `MaxBackoff`. The Python and Rust SDKs use the same rule. One flush sends at most the signals buffered when
-  it started, and treatment results go out first, so a flood of signals
-  can't hold back results or heartbeats.
+  it started, and treatment results go out first, and between the batches
+  of a flush or of a resend after a reconnect go the queued results and a
+  heartbeat when one is due, so a flood of signals can't hold back results
+  or heartbeats.
 - **Signal data** is JSON-like and nests at most 16 levels (`MaxDataDepth`;
   the data object is level 1); deeper data is an error from `Signal`. A
   number that is not finite (NaN, ±Inf) goes out as the string `"NaN"`,
@@ -133,7 +140,10 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   honour it; a panic or an overrun is reported as a failure, never a crash of
   your service. A remedy that overruns is reported `FAILED` with an undo ref:
   if it still completes, its undo is kept under that ref, so the healer can
-  roll it back. Undo data stays here, and an undo is used up when its
+  roll it back. One that ends with a deadline error (it stopped at its
+  `ctx` deadline, or at one of its own) didn't finish either: what it did
+  before may stay, so it counts as a change, and no older step is rolled
+  back here over it. Undo data stays here, and an undo is used up when its
   rollback starts, so it never runs twice. At most 1000 undo values are
   kept, each for at most 24 hours; past either bound the oldest is forgotten,
   and a rollback of a forgotten reference is refused (`invalid_params`). Steps run one at a time; at most 4

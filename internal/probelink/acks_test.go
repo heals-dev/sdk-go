@@ -21,6 +21,7 @@ type ackHealer struct {
 	healsv1.UnimplementedProbeLinkServer
 	mode    atomic.Value
 	retried atomic.Bool
+	hellos  atomic.Int32
 	got     chan *healsv1.SignalBatch
 }
 
@@ -31,6 +32,7 @@ func (h *ackHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage
 			return nil
 		}
 		if msg.GetHello() != nil {
+			h.hellos.Add(1)
 			w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-a"), MaxBatchSize: 1, HeartbeatSeconds: 1, ProtocolVersion: "1.2"}
 			if err := stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}}); err != nil {
 				return err
@@ -328,7 +330,7 @@ func TestHeldBatchesGoOnceTheOldestIsAcknowledged(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &sink{}
-	if err := l.resendRetries(s); err != nil || len(s.sent) != 0 {
+	if err := l.resendRetries(s, func() error { return nil }); err != nil || len(s.sent) != 0 {
 		t.Fatalf("sent %v before the oldest was acknowledged (%v)", s.sent, err)
 	}
 	l.ack(&healsv1.BatchAck{BatchId: 1})
@@ -337,7 +339,7 @@ func TestHeldBatchesGoOnceTheOldestIsAcknowledged(t *testing.T) {
 	default:
 		t.Fatal("the main loop was not woken")
 	}
-	if err := l.resendRetries(s); err != nil || len(s.sent) != 2 || s.sent[0].GetBatchId() != 2 || s.sent[1].GetBatchId() != 3 {
+	if err := l.resendRetries(s, func() error { return nil }); err != nil || len(s.sent) != 2 || s.sent[0].GetBatchId() != 2 || s.sent[1].GetBatchId() != 3 {
 		t.Fatalf("after the ack sent %v (%v)", s.sent, err)
 	}
 	if l.sends[2] != 2 || l.sends[3] != 2 {
@@ -367,4 +369,97 @@ func TestPendingBatchesFollowTheOldestAfterAReconnect(t *testing.T) {
 		t.Fatalf("resent %v, want 1 then 2 and 3", got)
 	}
 	waitPending(t, l, 0)
+}
+
+// The acks that answer the probe's own batches are not counted as the
+// healer's messages: a flood of signals that makes more than
+// MaxHealerMessagesPerMinute batches in a minute, each acknowledged, keeps
+// its session.
+func TestAcksForTheProbesBatchesDoNotCountAsAFlood(t *testing.T) {
+	h, addr, _ := startAckHealer(t, "", "ack")
+	n := MaxHealerMessagesPerMinute + 200
+	cfg := testConfig(addr)
+	cfg.MaxBuffer = 2 * n
+	cfg.MaxBackoff = 5 * time.Second // a flooded session would wait this long
+	l := New(cfg)
+	for i := range n {
+		l.Enqueue(sig(fmt.Sprint(i)))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go l.Run(ctx)
+	// The healer takes one signal per batch (MaxBatchSize 1).
+	deadline := time.After(60 * time.Second)
+	for got := 0; got < n; {
+		select {
+		case b := <-h.got:
+			got += len(b.GetSignals())
+		case <-deadline:
+			t.Fatalf("the healer got %d of %d signals", got, n)
+		}
+	}
+	waitPending(t, l, 0)
+	if s := h.hellos.Load(); s != 1 {
+		t.Fatalf("%d sessions: acks for the probe's batches ended one as a flood", s)
+	}
+}
+
+// Only the first ack after each send of a pending batch answers it; a
+// repeat, or an ack for a batch not pending, counts as the healer's message.
+func TestOnlyTheFirstAckAfterASendAnswersIt(t *testing.T) {
+	l := New(testConfig("unused"))
+	l.acks = true
+	l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{sig("a")}})
+	retry := &healsv1.BatchAck{BatchId: 1, Retry: true}
+	if !l.ack(retry) || l.ack(retry) {
+		t.Fatal("want the first retry ack to answer the send, and the repeat not")
+	}
+	if l.ack(&healsv1.BatchAck{BatchId: 1}) {
+		t.Fatal("an ack with no send since the last was taken as an answer")
+	}
+	if l.ack(&healsv1.BatchAck{BatchId: 7}) {
+		t.Fatal("an ack for a batch never sent was taken as an answer")
+	}
+}
+
+// resultStream records what is sent, and queues a result after the first
+// batch.
+type resultStream struct {
+	linkStream
+	box    *outbox
+	sent   []*healsv1.ProbeMessage
+	result *healsv1.TreatmentResult
+}
+
+func (s *resultStream) Send(m *healsv1.ProbeMessage) error {
+	s.sent = append(s.sent, m)
+	if s.result != nil && m.GetSignals() != nil {
+		queue(s.box, queued{res: s.result, done: func() {}})
+		s.result = nil
+	}
+	return nil
+}
+
+// The batches released after a reconnect go out with the queued results
+// between them, as a flush's do: a backlog of resends can't hold back a
+// step's result.
+func TestResendsDoNotHoldBackResults(t *testing.T) {
+	l := New(testConfig("unused"))
+	l.cfg.Log = quiet()
+	l.acks = true
+	for _, id := range []string{"a", "b", "c", "d"} {
+		l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{sig(id)}})
+	}
+	if err := l.resendPending(&sink{}); err != nil {
+		t.Fatal(err)
+	}
+	l.ack(&healsv1.BatchAck{BatchId: 1})
+	box := newOutbox()
+	s := &resultStream{box: box, result: &healsv1.TreatmentResult{TreatmentId: "t", Outcome: healsv1.Outcome_OUTCOME_APPLIED}}
+	if err := l.resendRetries(s, func() error { return l.sendResults(s, box) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sent) != 4 || s.sent[1].GetTreatmentResult().GetTreatmentId() != "t" {
+		t.Fatalf("the result didn't go out right after the first resent batch: %v", s.sent)
+	}
 }

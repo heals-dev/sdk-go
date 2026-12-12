@@ -78,7 +78,10 @@ func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 // CRL replaced on disk applies from the next connection; the CRL must be
 // signed by the CA that issued the healer's certificate and not be past its
 // next update. A CRL that can't be read, parsed or trusted fails the
-// handshake: revocation is never skipped.
+// handshake: revocation is never skipped. The file may hold more CRLs (PEM
+// blocks): each intermediate CA in the healer's chain whose issuer has one
+// there must not be listed in it either, so an intermediate revoked by the
+// CA above it is refused (one whose issuer has none there is not checked).
 func ClientTLSWithCRL(certFile, keyFile, caFile, crlFile string) (*tls.Config, error) {
 	cfg, err := ClientTLS(certFile, keyFile, caFile)
 	if err != nil {
@@ -95,40 +98,98 @@ func ClientTLSWithCRL(certFile, keyFile, caFile, crlFile string) (*tls.Config, e
 	return cfg, nil
 }
 
-// NotRevoked checks the healer certificate of the verified chains against
-// the CRL in crlFile, as of now; see ClientTLSWithCRL.
+// NotRevoked checks a verified chain against the CRLs in crlFile, as of
+// now; see ClientTLSWithCRL. The healer's certificate needs a CRL from its
+// issuer; each intermediate CA below the pinned one is checked against its
+// issuer's CRL when the file holds one. One verified chain that passes is
+// enough; otherwise the first chain's error is returned.
 func NotRevoked(crlFile string, chains [][]*x509.Certificate, now time.Time) error {
-	if len(chains) == 0 || len(chains[0]) < 2 {
+	if len(chains) == 0 {
 		return errors.New("revocation: no verified chain to the CA")
 	}
-	leaf, issuer := chains[0][0], chains[0][1]
-	data, err := os.ReadFile(crlFile)
+	crls, err := readCRLs(crlFile)
 	if err != nil {
 		return fmt.Errorf("revocation: CRL: %w", err)
 	}
-	if block, _ := pem.Decode(data); block != nil {
-		if block.Type != "X509 CRL" {
-			return fmt.Errorf("revocation: CRL: a PEM %q block, not X509 CRL", block.Type)
+	var first error
+	for _, chain := range chains {
+		err := chainNotRevoked(crls, chain, now)
+		if err == nil {
+			return nil
 		}
-		data = block.Bytes
+		if first == nil {
+			first = err
+		}
 	}
-	crl, err := x509.ParseRevocationList(data)
-	if err != nil {
-		return fmt.Errorf("revocation: CRL: %w", err)
+	return first
+}
+
+// chainNotRevoked checks each certificate of chain but the last (the pinned
+// CA) against the first CRL from its issuer; the healer's own certificate
+// must have one.
+func chainNotRevoked(crls []*x509.RevocationList, chain []*x509.Certificate, now time.Time) error {
+	if len(chain) < 2 {
+		return errors.New("revocation: no verified chain to the CA")
 	}
-	if !bytes.Equal(crl.RawIssuer, issuer.RawSubject) {
-		return errors.New("revocation: the CRL is not from the healer certificate's issuer")
-	}
-	if err := crl.CheckSignatureFrom(issuer); err != nil {
-		return fmt.Errorf("revocation: CRL signature: %w", err)
-	}
-	if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate) {
-		return fmt.Errorf("revocation: the CRL expired at %s", crl.NextUpdate.UTC().Format(time.RFC3339))
-	}
-	for _, r := range crl.RevokedCertificateEntries {
-		if r.SerialNumber != nil && r.SerialNumber.Cmp(leaf.SerialNumber) == 0 {
-			return errors.New("revocation: the healer certificate is revoked")
+	for i, cert := range chain[:len(chain)-1] {
+		what := "the healer certificate"
+		if i > 0 {
+			what = fmt.Sprintf("the intermediate CA %q", cert.Subject.CommonName)
+		}
+		issuer := chain[i+1]
+		var crl *x509.RevocationList
+		for _, c := range crls {
+			if bytes.Equal(c.RawIssuer, issuer.RawSubject) {
+				crl = c
+				break
+			}
+		}
+		if crl == nil {
+			if i == 0 {
+				return errors.New("revocation: the CRL is not from the healer certificate's issuer")
+			}
+			continue
+		}
+		if err := crl.CheckSignatureFrom(issuer); err != nil {
+			return fmt.Errorf("revocation: CRL signature: %w", err)
+		}
+		if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate) {
+			return fmt.Errorf("revocation: the CRL expired at %s", crl.NextUpdate.UTC().Format(time.RFC3339))
+		}
+		for _, r := range crl.RevokedCertificateEntries {
+			if r.SerialNumber != nil && r.SerialNumber.Cmp(cert.SerialNumber) == 0 {
+				return fmt.Errorf("revocation: %s is revoked", what)
+			}
 		}
 	}
 	return nil
+}
+
+// readCRLs reads the CRLs in path: PEM blocks, each an X509 CRL, or else one
+// DER CRL.
+func readCRLs(path string) ([]*x509.RevocationList, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	block, rest := pem.Decode(data)
+	if block == nil {
+		crl, err := x509.ParseRevocationList(data)
+		if err != nil {
+			return nil, err
+		}
+		return []*x509.RevocationList{crl}, nil
+	}
+	var crls []*x509.RevocationList
+	for ; block != nil; block, rest = pem.Decode(rest) {
+		if block.Type != "X509 CRL" {
+			return nil, fmt.Errorf("a PEM %q block, not X509 CRL", block.Type)
+		}
+		crl, err := x509.ParseRevocationList(block.Bytes)
+		if err != nil {
+			return nil, err
+		}
+		crls = append(crls, crl)
+	}
+	return crls, nil
 }

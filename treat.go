@@ -411,6 +411,12 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 			e.late[ref] = lateApply{start: e.undoSeq}
 			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_FAILED, ref
 			res.Detail = "overran deadline; if it still completes, undo_ref " + ref + " rolls it back"
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+			// Stopped at its deadline (the context's, or one of its own):
+			// it didn't finish, and what it did before may stay. A change,
+			// so no older step is rolled back here over it.
+			e.undoSeq++
+			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		case err != nil:
 			res.Outcome, res.Detail = healsv1.Outcome_OUTCOME_FAILED, short(err)
 		default:
