@@ -450,3 +450,36 @@ func TestClientTLSWithCRLRefusesARevokedHealer(t *testing.T) {
 		t.Fatal("a missing CRL file: want an error")
 	}
 }
+
+// The link never resumes a TLS session, even with a session cache in its
+// config: a resumed handshake skips the certificate checks, the CRL among
+// them, so each connection makes a full one.
+func TestTheLinkNeverResumesATLSSession(t *testing.T) {
+	ca := newCA(t)
+	h, addr := startTLSHealer(t, ca)
+	certFile, keyFile := ca.leaf(t, "probe", "", "spiffe://heals.dev/probe/k8s")
+	tlsCfg, err := ClientTLS(certFile, keyFile, filepath.Join(ca.dir, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg.ServerName = "localhost"
+	tlsCfg.ClientSessionCache = tls.NewLRUClientSessionCache(8)
+	cfg := testConfig(addr)
+	cfg.TLS = tlsCfg
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	l := New(cfg)
+	l.maxAge = 200 * time.Millisecond // so it reconnects
+	go l.Run(ctx)
+
+	for i := range 3 {
+		select {
+		case st := <-h.states:
+			if st.DidResume {
+				t.Fatalf("connection %d resumed a TLS session", i+1)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("connection %d never came", i+1)
+		}
+	}
+}

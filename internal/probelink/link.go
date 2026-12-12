@@ -516,7 +516,12 @@ func (l *Link) session(ctx context.Context) error {
 		}
 		addr = target
 	} else {
-		creds = credentials.NewTLS(l.cfg.TLS)
+		// Never resumed: a resumed handshake skips the certificate checks
+		// (VerifyPeerCertificate, and with it the CRL), so every connection
+		// makes a full one, whatever session cache the config was given.
+		tc := l.cfg.TLS.Clone()
+		tc.ClientSessionCache = nil
+		creds = credentials.NewTLS(tc)
 	}
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(creds),
