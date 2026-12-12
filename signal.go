@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/heals-dev/sdk-go/internal/fingerprint"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+	link "github.com/heals-dev/sdk-go/internal/probelink"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -38,10 +40,11 @@ var severities = map[string]healsv1.Severity{
 	"critical": healsv1.Severity_SEVERITY_CRITICAL,
 }
 
-// Signal reports a signal. It is buffered and sent in the next batch.
+// Signal reports a signal. It is buffered and sent in the next batch. One
+// over 64 KiB encoded is dropped and counted.
 func (p *Probe) Signal(s Signal) error {
 	w, err := p.wire(s)
-	if err != nil {
+	if err != nil && !errors.Is(err, errTooLarge) {
 		return err
 	}
 	p.mu.Lock()
@@ -51,9 +54,17 @@ func (p *Probe) Signal(s Signal) error {
 		return fmt.Errorf("heals: Start the probe before reporting signals")
 	}
 	p.mu.Unlock()
+	if w == nil {
+		l.Drop()
+		return nil
+	}
 	l.Enqueue(w)
 	return nil
 }
+
+// errTooLarge: the signal's data surely encodes to more than
+// link.MaxSignalBytes, so it would be dropped; it isn't converted at all.
+var errTooLarge = errors.New("heals: signal data too large")
 
 // Crash reports a crash of source (e.g. a worker) about subject, with the
 // error's text as the reason (cut to 200 characters).
@@ -88,9 +99,10 @@ func (p *Probe) wire(s Signal) (*healsv1.Signal, error) {
 	s.Kind, s.Source, s.Subject = valid(s.Kind), valid(s.Source), valid(s.Subject)
 	// Cleaned before it is converted: structpb refuses a key or string that
 	// is not UTF-8, and the signal would be lost instead of cleaned.
-	clean, ok := cleanMap(s.Data, 1)
-	if !ok {
-		return nil, fmt.Errorf("heals: signal data nested deeper than %d levels", MaxDataDepth)
+	c := cleaner{left: link.MaxSignalBytes}
+	clean, err := c.cleanMap(s.Data, 1)
+	if err != nil {
+		return nil, err
 	}
 	data, err := structpb.NewStruct(clean)
 	if err != nil {
@@ -108,57 +120,85 @@ func valid(s string) string {
 	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
 }
 
+// cleaner cleans signal data (see cleanMap) within a budget of encoded
+// bytes: it counts a lower bound of the encoded size (at least 2 bytes for
+// every value, and every key and string its length) and stops once that
+// passes the budget, so data far too large to send costs about
+// MaxSignalBytes/2 steps here, not a full copy and conversion.
+type cleaner struct{ left int }
+
+func (c *cleaner) spend(n int) error {
+	if c.left -= n; c.left < 0 {
+		return errTooLarge
+	}
+	return nil
+}
+
 // cleanMap copies m, at depth level, with every key and string made valid
 // (see valid) and every number that is not finite (NaN, ±Inf: not JSON, and
 // a store may refuse them) made the string protobuf's JSON gives it ("NaN",
-// "Infinity", "-Infinity"); false when m nests deeper than MaxDataDepth.
+// "Infinity", "-Infinity"); an error when m nests deeper than MaxDataDepth,
+// or surely encodes to more than the budget (errTooLarge).
 // Values of other types are left as they are, for structpb to take or refuse.
-func cleanMap(m map[string]any, level int) (map[string]any, bool) {
+func (c *cleaner) cleanMap(m map[string]any, level int) (map[string]any, error) {
 	if level > MaxDataDepth {
-		return nil, false
+		return nil, errTooDeep
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		c, ok := cleanAny(v, level)
-		if !ok {
-			return nil, false
+		if err := c.spend(2 + len(k)); err != nil {
+			return nil, err
 		}
-		out[valid(k)] = c
+		cv, err := c.cleanAny(v, level)
+		if err != nil {
+			return nil, err
+		}
+		out[valid(k)] = cv
 	}
-	return out, true
+	return out, nil
 }
 
-func cleanAny(v any, level int) (any, bool) {
+var errTooDeep = fmt.Errorf("heals: signal data nested deeper than %d levels", MaxDataDepth)
+
+// cleanAny cleans one value; its 2 bytes are spent by the caller.
+func (c *cleaner) cleanAny(v any, level int) (any, error) {
 	switch v := v.(type) {
 	case string:
-		return valid(v), true
+		if err := c.spend(len(v)); err != nil {
+			return nil, err
+		}
+		return valid(v), nil
 	case float64:
-		return finite(v), true
+		return finite(v), nil
 	case float32:
-		return finite(float64(v)), true
+		return finite(float64(v)), nil
 	case json.Number:
 		// Out of a double's range parses as ±Inf (with an error).
 		if f, err := v.Float64(); err == nil || math.IsInf(f, 0) {
-			return finite(f), true
+			return finite(f), nil
 		}
-		return v, true
+		return v, nil
 	case map[string]any:
-		return cleanMap(v, level+1)
+		return c.cleanMap(v, level+1)
 	case []any:
 		if level+1 > MaxDataDepth {
-			return nil, false
+			return nil, errTooDeep
+		}
+		// Spent before the copy is made: a huge list costs nothing here.
+		if err := c.spend(2 * len(v)); err != nil {
+			return nil, err
 		}
 		out := make([]any, len(v))
 		for i, e := range v {
-			c, ok := cleanAny(e, level+1)
-			if !ok {
-				return nil, false
+			ce, err := c.cleanAny(e, level+1)
+			if err != nil {
+				return nil, err
 			}
-			out[i] = c
+			out[i] = ce
 		}
-		return out, true
+		return out, nil
 	}
-	return v, true
+	return v, nil
 }
 
 // finite is f, or for NaN and ±Inf the string protobuf's JSON mapping uses.

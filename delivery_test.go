@@ -13,6 +13,8 @@ import (
 
 	"github.com/heals-dev/sdk-go/internal/admission"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+	link "github.com/heals-dev/sdk-go/internal/probelink"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -271,6 +273,35 @@ func TestSignalDataIsCleanedNotRefused(t *testing.T) {
 	}
 	if f["ok"].GetNumberValue() != 1.5 {
 		t.Fatalf("ok: %v", f["ok"])
+	}
+}
+
+// Signal data surely too large to send is dropped and counted before it is
+// copied or converted, so a huge input costs the caller little; data just
+// under the limit still goes.
+func TestHugeSignalDataIsDroppedBeforeItIsConverted(t *testing.T) {
+	p, err := New(Config{Patient: "checkout", Healer: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.Start(ctx)
+	huge := map[string]any{"l": make([]any, 1_000_000)}
+	allocs := testing.AllocsPerRun(1, func() {
+		if err := p.Signal(Signal{Kind: "log", Source: "w", Data: huge}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 1000 {
+		t.Fatalf("%v allocations for a signal that is dropped", allocs)
+	}
+	if st := p.link.Stats(); st.Dropped != 2 || st.Buffered != 0 {
+		t.Fatalf("dropped %d, buffered %d", st.Dropped, st.Buffered)
+	}
+	near := map[string]any{"s": strings.Repeat("x", 60<<10), "l": make([]any, 500)}
+	if w, err := p.wire(Signal{Kind: "log", Source: "w", Data: near}); err != nil || proto.Size(w) > link.MaxSignalBytes {
+		t.Fatalf("data under the limit: %v", err)
 	}
 }
 

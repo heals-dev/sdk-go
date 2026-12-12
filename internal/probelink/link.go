@@ -321,6 +321,14 @@ func (l *Link) Enqueue(s *healsv1.Signal) {
 	}
 }
 
+// Drop counts a signal dropped before it was enqueued (its data surely
+// encodes to more than MaxSignalBytes).
+func (l *Link) Drop() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropped++
+}
+
 // Stats reports the link's state.
 type Stats struct {
 	Status   string
