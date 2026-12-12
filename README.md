@@ -92,7 +92,10 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   say) pushes out its own repeats, not the other incidents waiting to be
   sent; one whose subject varies (a client's input in it) pushes out only
   signals of its own kind and source. Keep a client's input out of the
-  kind and source. A batch is sent at most 5 times: one the
+  kind and source. At most 64 batches (`MaxPending`) wait for an ack;
+  while that many do, no new batch is sent and signals wait in the
+  buffer, so a flood can't push another incident's batch out. A batch is
+  sent at most 5 times: one the
   healer never acknowledges is then given up and counted as dropped, so it
   can't hold up the link. Every send counts: after a reconnect only the
   oldest pending batch goes at once, and the ones behind it follow once the

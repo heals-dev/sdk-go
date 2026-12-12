@@ -2,6 +2,7 @@ package probelink
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"sync"
@@ -156,42 +157,66 @@ func TestRetryAckResendsAtNextHeartbeat(t *testing.T) {
 	waitPending(t, l, 0)
 }
 
-func TestPendingIsBoundedAndTheOldestReportedDropped(t *testing.T) {
+// While MaxPending batches wait for an ack no new batch is sent: signals
+// wait in the buffer, and no pending batch is given up for a newer one.
+func TestPendingIsBoundedAndSignalsWaitInTheBuffer(t *testing.T) {
 	h, addr, _ := startAckHealer(t, "", "silent")
 	cfg := testConfig(addr)
 	cfg.MaxPending = 2
 	l := runLink(t, cfg)
 	waitStatus(t, l, "ready")
 
-	for _, id := range []string{"1", "2", "3"} {
+	for _, id := range []string{"1", "2"} {
 		l.Enqueue(sig(id))
 		nextBatch(t, h)
 	}
 	waitPending(t, l, 2)
-	// The given-up batch is reported once, in a batch of its own with no id.
-	if b := nextBatch(t, h); b.GetBatchId() != 0 || b.GetDropped() != 1 || len(b.GetSignals()) != 0 {
-		t.Fatalf("drop report: id %d dropped %d signals %d, want 0, 1, 0", b.GetBatchId(), b.GetDropped(), len(b.GetSignals()))
+	l.Enqueue(sig("3"))
+	select {
+	case b := <-h.got:
+		t.Fatalf("batch %d sent while pending was full", b.GetBatchId())
+	case <-time.After(400 * time.Millisecond):
 	}
-	l.Enqueue(sig("4"))
-	if b := nextBatch(t, h); b.GetBatchId() != 4 || b.GetDropped() != 0 {
-		t.Fatalf("batch %d dropped %d, want 4 and 0", b.GetBatchId(), b.GetDropped())
+	if st := l.Stats(); st.Pending != 2 || st.Buffered != 1 || st.Dropped != 0 {
+		t.Fatalf("stats %+v", st)
 	}
-	// And then it goes quiet: no churn of drop-report batches against a
-	// healer that never acknowledges.
-	extra := 0
-	for quiet := time.After(400 * time.Millisecond); ; {
-		select {
-		case b := <-h.got:
-			if len(b.GetSignals()) == 0 && b.GetBatchId() != 0 {
-				t.Fatalf("a drop-only batch was kept as pending (id %d)", b.GetBatchId())
-			}
-			extra++
-			if extra > 2 {
-				t.Fatalf("the link keeps sending batches (%d) to a silent healer", extra)
-			}
-		case <-quiet:
-			return
+}
+
+// While the healer doesn't acknowledge, a flood of one signal fills the
+// buffer, not pending: another incident's batch still waits for its ack
+// after any number of flushes, and the buffered signals go once acks make
+// room.
+func TestAFloodCantPushABatchOutOfPending(t *testing.T) {
+	cfg := testConfig("unused")
+	cfg.MaxPending, cfg.MaxBuffer = 4, 10
+	l := New(cfg)
+	l.cfg.Log = quiet()
+	l.acks = true
+	none := func() error { return nil }
+	s := &sink{}
+	l.Enqueue(printed("critical", "fp-critical"))
+	if err := l.flush(s, 500, none); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 200 {
+		l.Enqueue(printed(fmt.Sprint("noise-", i), "fp-noise"))
+		if err := l.flush(s, 500, none); err != nil {
+			t.Fatal(err)
 		}
+	}
+	l.mu.Lock()
+	_, kept := l.pending[1]
+	n := len(l.pending)
+	l.mu.Unlock()
+	if !kept || n != 4 || l.Stats().Buffered != 10 {
+		t.Fatalf("batch 1 kept %v, pending %d, stats %+v", kept, n, l.Stats())
+	}
+	l.ack(&healsv1.BatchAck{BatchId: 1})
+	if err := l.flush(s, 500, none); err != nil {
+		t.Fatal(err)
+	}
+	if st := l.Stats(); st.Pending != 4 || st.Buffered != 0 {
+		t.Fatalf("after an ack: %+v", st)
 	}
 }
 

@@ -11,7 +11,9 @@
 // BatchAck. After a reconnect pending batches are sent again, oldest first;
 // an ack with retry sends the batch again at the next heartbeat. The healer
 // ignores signals it already has. Pending batches are bounded (MaxPending):
-// past it the oldest is given up and reported as dropped. A batch is sent at
+// while that many wait no new batch is sent, and signals wait in the buffer,
+// where a flood drops its own repeats (evict), so a flood can't push another
+// incident's batch out of pending. A batch is sent at
 // most MaxBatchSends times: one the healer never acknowledges (it can't
 // store it, and ends the stream instead) is then given up and reported as
 // dropped too, so it can't hold up the link. Every send counts: after a
@@ -778,12 +780,19 @@ func (l *Link) sendResults(stream linkStream, box *outbox) error {
 
 // flush sends what is buffered, in batches: at most the signals buffered
 // when it started, so a steady flood can't keep it from returning, and
-// between batches whatever between sends (the queued results).
+// between batches whatever between sends (the queued results). While
+// MaxPending batches wait for an ack it sends none (see the package doc).
 func (l *Link) flush(stream linkStream, maxBatch int, between func() error) error {
 	l.mu.Lock()
 	left := len(l.buf)
 	l.mu.Unlock()
 	for {
+		l.mu.Lock()
+		full := l.acks && len(l.pending) >= l.cfg.MaxPending
+		l.mu.Unlock()
+		if full {
+			return nil
+		}
 		batch, dropped := l.take(min(maxBatch, left))
 		if len(batch) == 0 && dropped == 0 {
 			return nil
