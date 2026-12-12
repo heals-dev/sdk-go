@@ -152,7 +152,11 @@ func TestAResultWhoseSessionEndedIsUndelivered(t *testing.T) {
 	got := make(chan *healsv1.TreatmentResult, 1)
 	cfg := testConfig(addr)
 	cfg.Treat = blocking(release, &now, &peak)
-	cfg.Undelivered = func(r *healsv1.TreatmentResult) { got <- r }
+	cfg.Undelivered = func(rs ...*healsv1.TreatmentResult) {
+		for _, r := range rs {
+			got <- r
+		}
+	}
 	l := runLink(t, cfg)
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -195,7 +199,7 @@ func TestQueuedResultsAreUndeliveredWhenTheSessionEnds(t *testing.T) {
 	}
 	var got []*healsv1.TreatmentResult
 	l := New(testConfig("unused"))
-	l.cfg.Undelivered = func(r *healsv1.TreatmentResult) { got = append(got, r) }
+	l.cfg.Undelivered = func(rs ...*healsv1.TreatmentResult) { got = append(got, rs...) }
 	l.undelivered(left[0])
 	if len(got) != 1 || freed != 1 {
 		t.Fatalf("undelivered %d, freed %d", len(got), freed)
@@ -218,10 +222,12 @@ func TestAFailedResultSendHandsOnTheRest(t *testing.T) {
 	l := New(testConfig("unused"))
 	var mu sync.Mutex
 	var got []string
-	l.cfg.Undelivered = func(r *healsv1.TreatmentResult) {
+	l.cfg.Undelivered = func(rs ...*healsv1.TreatmentResult) {
 		mu.Lock()
 		defer mu.Unlock()
-		got = append(got, r.GetTreatmentId())
+		for _, r := range rs {
+			got = append(got, r.GetTreatmentId())
+		}
 	}
 	box := newOutbox()
 	var freed atomic.Int32

@@ -13,6 +13,7 @@ import (
 
 	"github.com/heals-dev/sdk-go/internal/admission"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 func bumpExecutor(t *testing.T, key healerKey, c *counter, apply func(context.Context, map[string]any) (any, error), log *slog.Logger) *executor {
@@ -270,5 +271,51 @@ func TestSignalDataIsCleanedNotRefused(t *testing.T) {
 	}
 	if f["ok"].GetNumberValue() != 1.5 {
 		t.Fatalf("ok: %v", f["ok"])
+	}
+}
+
+// Undelivered steps handed on together are rolled back newest first: each
+// undo restores the state its apply found, so undoing the oldest first would
+// leave the state the oldest step made.
+func TestUndeliveredStepsAreRolledBackNewestFirst(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	state := 0.0
+	remedies := map[string]Remedy{
+		"set": {Name: "set", Description: "x",
+			Apply: func(_ context.Context, p map[string]any) (any, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				was := state
+				state = p["to"].(float64)
+				return was, nil
+			},
+			Rollback: func(_ context.Context, undo any) error {
+				mu.Lock()
+				defer mu.Unlock()
+				state = undo.(float64)
+				return nil
+			}},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: time.Second, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	set := func(to float64) *healsv1.TreatmentResult {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			s.Remedy = "set"
+			s.Params, _ = structpb.NewStruct(map[string]any{"to": to})
+		}).GetTreatment().GetEnvelope()
+		r := e.handle(context.Background(), "checkout", "s", env)
+		if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+			t.Fatalf("set %v: %v", to, r)
+		}
+		return r
+	}
+	a, b := set(1), set(2)
+	e.undelivered(a, b)
+	if state != 0 {
+		t.Fatalf("state %v after rolling back both, want 0", state)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -189,23 +190,34 @@ func (e *executor) refuse(env *healsv1.SignedEnvelope, step *healsv1.TreatmentSt
 // patient. The rollback runs like one from the healer, one step at a time
 // and within the deadline, and uses up the undo; with the kill switch on
 // nothing runs. A remedy that overran (FAILED, with an undo_ref) is rolled
-// back too if it completes.
-func (e *executor) undelivered(res *healsv1.TreatmentResult) {
-	if o := res.GetOutcome(); o != healsv1.Outcome_OUTCOME_APPLIED && o != healsv1.Outcome_OUTCOME_FAILED {
-		return
-	}
-	ref := res.GetUndoRef()
+// back too if it completes. Several results are rolled back together, under
+// one hold of the lock, newest apply first: each undo restores the state
+// its apply found, so the oldest must be undone last.
+func (e *executor) undelivered(results ...*healsv1.TreatmentResult) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, ok := e.late[ref]; ok {
-		e.late[ref] = true
-		e.log.Warn("heals: undelivered step overran; rolled back if it completes", "undo_ref", link.LogString(ref))
-		return
+	var refs []string
+	for _, res := range results {
+		if o := res.GetOutcome(); o != healsv1.Outcome_OUTCOME_APPLIED && o != healsv1.Outcome_OUTCOME_FAILED {
+			continue
+		}
+		ref := res.GetUndoRef()
+		if _, ok := e.late[ref]; ok {
+			e.late[ref] = true
+			e.log.Warn("heals: undelivered step overran; rolled back if it completes", "undo_ref", link.LogString(ref))
+			continue
+		}
+		if _, ok := e.undo[ref]; !ok && res.GetOutcome() == healsv1.Outcome_OUTCOME_FAILED {
+			continue // failed outright, or a rollback: nothing to undo
+		}
+		refs = append(refs, ref)
 	}
-	if _, ok := e.undo[ref]; !ok && res.GetOutcome() == healsv1.Outcome_OUTCOME_FAILED {
-		return // failed outright, or a rollback: nothing to undo
+	// Newest first; a ref no longer kept (it can't be rolled back) sorts
+	// last, and rollBackLocally logs it.
+	sort.SliceStable(refs, func(i, j int) bool { return e.undo[refs[i]].seq > e.undo[refs[j]].seq })
+	for _, ref := range refs {
+		e.rollBackLocally(ref)
 	}
-	e.rollBackLocally(ref)
 }
 
 // rollBackLocally runs the rollback of the undo kept under ref. Called with

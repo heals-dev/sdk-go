@@ -127,9 +127,11 @@ type Config struct {
 	Remedies []*healsv1.RemedyDescriptor
 	Treat    func(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
 
-	// Undelivered gets the result of a step that ran but whose session ended
-	// before the result was sent (the link has logged it). Optional.
-	Undelivered func(*healsv1.TreatmentResult)
+	// Undelivered gets the results of steps that ran but whose session ended
+	// before the result was sent (the link has logged them), oldest first;
+	// those a session ends with come in one call, so they can be rolled back
+	// newest first. Optional.
+	Undelivered func(...*healsv1.TreatmentResult)
 }
 
 // Link is one patient's connection to the healer.
@@ -394,8 +396,8 @@ func (l *Link) session(ctx context.Context) error {
 	// session ends was never sent.
 	results := newOutbox()
 	defer func() {
-		for _, it := range results.close() {
-			go l.undelivered(it) // it may roll back: the link doesn't wait
+		if left := results.close(); len(left) > 0 {
+			go l.undelivered(left...) // they may roll back: the link doesn't wait
 		}
 	}()
 	go func() {
@@ -489,8 +491,8 @@ func (l *Link) sendResults(stream linkStream, box *outbox) error {
 			if ran(it.res) {
 				l.cfg.Log.Warn("heals: treatment result may not have reached the healer", resultAttrs(l.cfg.Patient, it.res)...)
 			}
-			for _, rest := range append(items[i+1:], box.take()...) {
-				go l.undelivered(rest)
+			if rest := append(items[i+1:], box.take()...); len(rest) > 0 {
+				go l.undelivered(rest...)
 			}
 			return err
 		}
@@ -609,16 +611,20 @@ func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.Signe
 	}()
 }
 
-// undelivered handles a result that never went out: logged when its step
-// ran, then handed to Config.Undelivered; its slot is freed after that.
-func (l *Link) undelivered(it queued) {
-	defer it.done()
-	if !ran(it.res) {
-		return
+// undelivered handles results that never went out: each logged when its
+// step ran, then handed to Config.Undelivered together; their slots are
+// freed after that.
+func (l *Link) undelivered(items ...queued) {
+	var gone []*healsv1.TreatmentResult
+	for _, it := range items {
+		defer it.done()
+		if ran(it.res) {
+			l.cfg.Log.Warn("heals: treatment result not delivered: its session ended", resultAttrs(l.cfg.Patient, it.res)...)
+			gone = append(gone, it.res)
+		}
 	}
-	l.cfg.Log.Warn("heals: treatment result not delivered: its session ended", resultAttrs(l.cfg.Patient, it.res)...)
-	if l.cfg.Undelivered != nil {
-		l.cfg.Undelivered(it.res)
+	if len(gone) > 0 && l.cfg.Undelivered != nil {
+		l.cfg.Undelivered(gone...)
 	}
 }
 

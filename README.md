@@ -107,7 +107,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   step, outcome and undo ref) and rolls an applied step back here, like a
   rollback from the healer (within the deadline, the undo used up; nothing
   runs with the kill switch on); a remedy that overran is rolled back if it
-  still completes. A remedy that started is not cut short by its session
+  still completes. The steps a session ends with are rolled back together,
+  newest first, so each undo restores the state its apply found. A remedy that started is not cut short by its session
   ending. The healer marks such a step unknown and freezes the patient
   until a human looks. A result whose send failed may have reached the
   healer: it is logged, not rolled back.
