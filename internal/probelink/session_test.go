@@ -200,6 +200,28 @@ func TestBatchesAreBoundedInBytes(t *testing.T) {
 	}
 }
 
+// A full batch stays within MaxBatchBytes as sent: each signal's tag and
+// length, the batch's own fields and the ProbeMessage around it count too.
+func TestAFullBatchIsAtMostMaxBatchBytesAsSent(t *testing.T) {
+	l := New(Config{Patient: "p", MaxBuffer: 1000})
+	s := &healsv1.Signal{Id: "x"}
+	s.Subject = strings.Repeat("a", 2100-proto.Size(s)-3)
+	if proto.Size(s) != 2100 {
+		t.Fatalf("signal of %d bytes", proto.Size(s))
+	}
+	for range 600 {
+		l.Enqueue(s)
+	}
+	batch, _ := l.take(1000)
+	if len(batch) < 400 {
+		t.Fatalf("batch of %d", len(batch))
+	}
+	m := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Signals{Signals: &healsv1.SignalBatch{Signals: batch, Dropped: ^uint64(0), BatchId: ^uint64(0)}}}
+	if n := proto.Size(m); n > MaxBatchBytes {
+		t.Fatalf("a batch of %d bytes, over %d", n, MaxBatchBytes)
+	}
+}
+
 // hugeHealer welcomes the probe properly, then sends one message over the
 // receive limit.
 type hugeHealer struct {

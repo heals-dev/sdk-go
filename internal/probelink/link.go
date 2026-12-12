@@ -58,6 +58,7 @@ import (
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -614,20 +615,27 @@ func (l *Link) flush(stream linkStream, maxBatch int, between func() error) erro
 	}
 }
 
+// batchFraming is room kept in a batch for its own fields (dropped,
+// batch_id) and the ProbeMessage around it: each a tag, a length or a varint
+// of at most 10 bytes.
+const batchFraming = 32
+
 // take removes the next batch from the buffer, decoded: at most n signals
-// and MaxBatchBytes encoded. A signal over MaxSignalBytes is dropped and
+// and MaxBatchBytes as sent, framing included (each signal's tag and
+// length, and batchFraming). A signal over MaxSignalBytes is dropped and
 // counted.
 func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var batch []*healsv1.Signal
-	size, i := 0, 0
+	size, i := batchFraming, 0
 	for ; i < len(l.buf) && len(batch) < n; i++ {
 		sz := len(l.buf[i])
 		if sz > MaxSignalBytes {
 			l.dropped++
 			continue
 		}
+		sz += 1 + protowire.SizeVarint(uint64(sz)) // the field's tag and length
 		if len(batch) > 0 && size+sz > MaxBatchBytes {
 			break
 		}
