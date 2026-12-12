@@ -25,7 +25,7 @@ type Signal struct {
 	Subject  string         // what it is about, e.g. "orders"
 	Severity string         // debug, info, warning, error, critical; default error
 	Data     map[string]any // JSON-like, nested at most MaxDataDepth; NaN and ±Inf go as strings; keep it small and free of secrets
-	At       time.Time      // default now
+	At       time.Time      // default now; a time outside years 1 to 9999 (what a protobuf Timestamp holds) goes as now
 }
 
 // MaxDataDepth is how deeply Signal.Data may nest: the object itself is
@@ -76,8 +76,12 @@ func (p *Probe) wire(s Signal) (*healsv1.Signal, error) {
 	if !ok {
 		return nil, fmt.Errorf("heals: unknown severity %q", s.Severity)
 	}
-	if s.At.IsZero() {
-		s.At = time.Now()
+	// An unset time, or one a Timestamp can't hold (an event's epoch value
+	// gone wrong, say), goes as now: the healer can't use the signal, or the
+	// batch that carries it, otherwise.
+	at := timestamppb.New(s.At)
+	if s.At.IsZero() || at.CheckValid() != nil {
+		at = timestamppb.Now()
 	}
 	// Protobuf strings must be valid UTF-8: one bad string would make every
 	// batch that holds it fail to send. NUL goes too: a store may refuse it.
@@ -94,7 +98,7 @@ func (p *Probe) wire(s Signal) (*healsv1.Signal, error) {
 	}
 	return &healsv1.Signal{
 		Id: newID(), Source: s.Source, Type: "heals.signal." + s.Kind, Subject: s.Subject,
-		Time: timestamppb.New(s.At), Data: data, Patient: p.cfg.Patient, Severity: sev,
+		Time: at, Data: data, Patient: p.cfg.Patient, Severity: sev,
 		Fingerprint: fingerprint.Of(p.cfg.Patient, s.Kind, s.Source, s.Subject),
 	}, nil
 }

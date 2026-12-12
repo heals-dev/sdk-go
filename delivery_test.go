@@ -274,6 +274,29 @@ func TestSignalDataIsCleanedNotRefused(t *testing.T) {
 	}
 }
 
+// A Signal.At a protobuf Timestamp can't hold (outside years 1 to 9999)
+// goes as the time it is reported.
+func TestAnOutOfRangeSignalTimeGoesAsNow(t *testing.T) {
+	p, err := New(Config{Patient: "checkout", Healer: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC).Add(-time.Hour)} {
+		before := time.Now().Add(-time.Second)
+		w, err := p.wire(Signal{Kind: "k", Source: "s", At: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w.GetTime().CheckValid() != nil || w.GetTime().AsTime().Before(before) {
+			t.Fatalf("%v went as %v", at, w.GetTime())
+		}
+	}
+	fine := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if w, _ := p.wire(Signal{Kind: "k", Source: "s", At: fine}); !w.GetTime().AsTime().Equal(fine) {
+		t.Fatalf("a valid time went as %v", w.GetTime())
+	}
+}
+
 // Undelivered steps handed on together are rolled back newest first: each
 // undo restores the state its apply found, so undoing the oldest first would
 // leave the state the oldest step made.
