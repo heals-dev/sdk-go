@@ -135,6 +135,12 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	if wasted(reason) {
 		e.badSigs = append(e.badSigs, now)
 	}
+	// Validation ran (the step was within the limit): it counts towards the
+	// limit like a step that ran, so refused params can't repeat validate
+	// work (or leave hung validate goroutines) faster than steps may run.
+	if reason == admission.InvalidParams {
+		e.recent = append(e.recent, now)
+	}
 	if reason != "" {
 		return e.refuse(env, step, reason, "")
 	}

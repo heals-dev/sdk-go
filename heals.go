@@ -51,7 +51,7 @@ type Config struct {
 	HealerKeys []string    // public key files of the healer to pin; without them no treatment runs
 	KillSwitch bool        // start with treatments refused
 
-	MaxTreatmentsPerMinute int           // local rate limit; default 6
+	MaxTreatmentsPerMinute int           // local rate limit (steps run or refused by Validate); default 6
 	RemedyTimeout          time.Duration // deadline for one remedy; default 10 s
 	Log                    *slog.Logger
 
