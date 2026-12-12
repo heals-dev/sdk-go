@@ -136,8 +136,12 @@ type Config struct {
 type Link struct {
 	cfg Config
 
-	mu        sync.Mutex
-	buf       []*healsv1.Signal
+	mu sync.Mutex
+	// buf holds signals encoded, and pending holds batches encoded: a signal
+	// decoded can take many times its encoded size (a list of small values
+	// is a tree of objects), and what waits while the healer is unreachable
+	// must stay within MaxBuffer*MaxSignalBytes and MaxPending*MaxBatchBytes.
+	buf       [][]byte
 	dropped   uint64
 	status    string
 	sessionID string
@@ -146,7 +150,7 @@ type Link struct {
 	// Delivery acknowledgements (see the package doc).
 	acks      bool
 	nextBatch uint64
-	pending   map[uint64]*healsv1.SignalBatch
+	pending   map[uint64]kept
 	resend    map[uint64]bool
 	sends     map[uint64]int // how many times each pending batch was sent
 	// givenUp holds the batches given up under mu, logged once it is released
@@ -237,21 +241,21 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
 // signal over MaxSignalBytes encoded is dropped and counted here, so the
 // buffer never holds one while the healer is unreachable.
 func (l *Link) Enqueue(s *healsv1.Signal) {
-	big := proto.Size(s) > MaxSignalBytes
+	enc, err := proto.Marshal(s)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if big {
+	if err != nil || len(enc) > MaxSignalBytes {
 		l.dropped++
 		return
 	}
-	l.buf = append(l.buf, s)
+	l.buf = append(l.buf, enc)
 	if over := len(l.buf) - l.cfg.MaxBuffer; over > 0 {
 		l.buf = l.buf[over:]
 		l.dropped += uint64(over)
@@ -527,15 +531,16 @@ func (l *Link) flush(stream linkStream, maxBatch int, between func() error) erro
 	}
 }
 
-// take removes the next batch from the buffer: at most n signals and
-// MaxBatchBytes encoded. A signal over MaxSignalBytes is dropped and counted.
+// take removes the next batch from the buffer, decoded: at most n signals
+// and MaxBatchBytes encoded. A signal over MaxSignalBytes is dropped and
+// counted.
 func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var batch []*healsv1.Signal
 	size, i := 0, 0
 	for ; i < len(l.buf) && len(batch) < n; i++ {
-		sz := proto.Size(l.buf[i])
+		sz := len(l.buf[i])
 		if sz > MaxSignalBytes {
 			l.dropped++
 			continue
@@ -543,7 +548,12 @@ func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 		if len(batch) > 0 && size+sz > MaxBatchBytes {
 			break
 		}
-		batch = append(batch, l.buf[i])
+		s := &healsv1.Signal{}
+		if proto.Unmarshal(l.buf[i], s) != nil {
+			l.dropped++ // encoded here, so it can't happen
+			continue
+		}
+		batch = append(batch, s)
 		size += sz
 	}
 	l.buf = l.buf[i:]
@@ -554,9 +564,17 @@ func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 
 // putBack returns an unsent batch to the front of the buffer.
 func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
+	enc := make([][]byte, 0, len(batch))
+	for _, s := range batch {
+		if b, err := proto.Marshal(s); err == nil {
+			enc = append(enc, b)
+		} else {
+			dropped++
+		}
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.buf = append(batch, l.buf...)
+	l.buf = append(enc, l.buf...)
 	l.dropped += dropped
 	if over := len(l.buf) - l.cfg.MaxBuffer; over > 0 {
 		l.buf = l.buf[over:]
@@ -725,12 +743,32 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 	}
 	b.BatchId = l.nextBatch
 	l.nextBatch++
-	l.pending[b.BatchId] = b
+	enc, err := proto.Marshal(b)
+	if err != nil {
+		// Its signals were encoded already, so it can't happen: sent once.
+		b.BatchId = 0
+		return false
+	}
+	l.pending[b.BatchId] = kept{enc: enc, signals: len(b.GetSignals()), dropped: b.GetDropped()}
 	l.sends[b.BatchId] = 1
 	if len(l.pending) > l.cfg.MaxPending {
 		l.giveUp(l.pendingIDs()[0])
 	}
 	return true
+}
+
+// kept is a pending batch, encoded with its id.
+type kept struct {
+	enc     []byte
+	signals int
+	dropped uint64
+}
+
+// batch decodes a pending batch.
+func (k kept) batch() *healsv1.SignalBatch {
+	b := &healsv1.SignalBatch{}
+	_ = proto.Unmarshal(k.enc, b) // it was encoded here
+	return b
 }
 
 type givenUp struct {
@@ -747,8 +785,8 @@ func (l *Link) giveUp(id uint64) {
 	delete(l.resend, id)
 	sends := l.sends[id]
 	delete(l.sends, id)
-	l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
-	l.givenUp = append(l.givenUp, givenUp{id, len(gone.GetSignals()), sends})
+	l.dropped += uint64(gone.signals) + gone.dropped
+	l.givenUp = append(l.givenUp, givenUp{id, gone.signals, sends})
 }
 
 // logGivenUp logs the batches given up. Callers must not hold mu: the log
@@ -807,32 +845,30 @@ func (l *Link) pendingIDs() []uint64 {
 func (l *Link) resendPending(stream linkStream) error {
 	l.mu.Lock()
 	defer l.logGivenUp()
-	var batches []*healsv1.SignalBatch
+	var batches []kept
 	counted := false
 	for _, id := range l.pendingIDs() {
-		b := l.pending[id]
-		if !l.acks {
-			b = &healsv1.SignalBatch{Signals: b.GetSignals(), Dropped: b.GetDropped()}
-		} else if !counted {
+		if l.acks && !counted {
 			counted = true
 			if !l.again(id) {
 				continue
 			}
 		}
-		batches = append(batches, b)
+		batches = append(batches, l.pending[id])
 	}
-	if !l.acks {
-		l.pending, l.sends = map[uint64]*healsv1.SignalBatch{}, map[uint64]int{}
+	noIDs := !l.acks
+	if noIDs {
+		l.pending, l.sends = map[uint64]kept{}, map[uint64]int{}
 	}
 	l.resend = map[uint64]bool{}
 	l.mu.Unlock()
-	return send(stream, batches)
+	return send(stream, batches, noIDs)
 }
 
 func (l *Link) resendRetries(stream linkStream) error {
 	l.mu.Lock()
 	defer l.logGivenUp()
-	var batches []*healsv1.SignalBatch
+	var batches []kept
 	for _, id := range l.pendingIDs() {
 		if l.resend[id] && l.again(id) {
 			batches = append(batches, l.pending[id])
@@ -840,11 +876,17 @@ func (l *Link) resendRetries(stream linkStream) error {
 	}
 	l.resend = map[uint64]bool{}
 	l.mu.Unlock()
-	return send(stream, batches)
+	return send(stream, batches, false)
 }
 
-func send(stream linkStream, batches []*healsv1.SignalBatch) error {
-	for _, b := range batches {
+// send sends pending batches, each decoded only as it goes out; with noIDs
+// without their ids.
+func send(stream linkStream, batches []kept, noIDs bool) error {
+	for _, k := range batches {
+		b := k.batch()
+		if noIDs {
+			b.BatchId = 0
+		}
 		if err := stream.Send(&healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Signals{Signals: b}}); err != nil {
 			return err
 		}

@@ -61,7 +61,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect. A batch carries at most
   1 MiB; a signal over 64 KiB encoded is dropped and counted when it is
-  reported, so it is never buffered. A batch is sent at most 5 times: one the
+  reported, so it is never buffered. Buffered signals and unacknowledged
+  batches are kept encoded, so what they hold in memory is bounded by those
+  sizes, whatever the data decodes to. A batch is sent at most 5 times: one the
   healer never acknowledges is then given up and counted as dropped, so it
   can't hold up the link; a reconnect counts only for the oldest pending
   batch, so the ones behind it are not given up with it. One flush sends at most the signals buffered when
