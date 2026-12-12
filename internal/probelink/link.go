@@ -1,8 +1,9 @@
 // Package probelink streams one patient's signals to the healer over the heals
 // probe protocol (docs/14-protocol.md): dial out, Hello, wait for Welcome,
 // then batches and heartbeats. A bounded buffer holds signals while the healer
-// is unreachable; when it is full the oldest are dropped and counted, and the
-// count goes out with the next batch.
+// is unreachable; when it is full a signal is dropped and counted (the oldest
+// of the fingerprint with the most signals buffered, so one noisy signal
+// can't push out the others), and the count goes out with the next batch.
 //
 // Delivery: when the healer acknowledges batches (protocol 1.2, announced in
 // Welcome), each batch carries a batch_id and stays pending until its
@@ -183,7 +184,9 @@ type Link struct {
 	// decoded can take many times its encoded size (a list of small values
 	// is a tree of objects), and what waits while the healer is unreachable
 	// must stay within MaxBuffer*MaxSignalBytes and MaxPending*MaxBatchBytes.
-	buf       [][]byte
+	buf []buffered
+	// perPrint counts the buffered signals of each fingerprint (see evict).
+	perPrint  map[string]int
 	dropped   uint64
 	status    string
 	sessionID string
@@ -224,6 +227,12 @@ type Link struct {
 	// unconfirmed is the current session's results sent but not yet known
 	// to have been read; only Run's goroutine uses it (heard aside).
 	unconfirmed *unconfirmed
+}
+
+// buffered is a signal in the buffer, encoded, with its fingerprint.
+type buffered struct {
+	enc []byte
+	fp  string
 }
 
 // maxUnconfirmed is how many sent results a session keeps until they are
@@ -355,12 +364,12 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: StableSession, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, perPrint: map[string]int{}, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: StableSession, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
 }
 
-// Enqueue buffers a signal, dropping the oldest when the buffer is full. A
-// signal over MaxSignalBytes encoded is dropped and counted here, so the
-// buffer never holds one while the healer is unreachable.
+// Enqueue buffers a signal; when the buffer is full one is dropped (see
+// evict). A signal over MaxSignalBytes encoded is dropped and counted here,
+// so the buffer never holds one while the healer is unreachable.
 func (l *Link) Enqueue(s *healsv1.Signal) {
 	enc, err := proto.Marshal(s)
 	l.mu.Lock()
@@ -369,10 +378,41 @@ func (l *Link) Enqueue(s *healsv1.Signal) {
 		l.dropped++
 		return
 	}
-	l.buf = append(l.buf, enc)
-	if over := len(l.buf) - l.cfg.MaxBuffer; over > 0 {
-		l.buf = l.buf[over:]
-		l.dropped += uint64(over)
+	l.buf = append(l.buf, buffered{enc, s.GetFingerprint()})
+	l.perPrint[s.GetFingerprint()]++
+	l.trim()
+}
+
+// trim drops signals past MaxBuffer, counted. Callers hold mu.
+func (l *Link) trim() {
+	for len(l.buf) > l.cfg.MaxBuffer {
+		l.evict()
+		l.dropped++
+	}
+}
+
+// evict drops the oldest signal of the fingerprint with the most signals
+// buffered (of those tied, the one whose oldest is oldest), so a flood of
+// one signal, however it is caused, pushes out its own repeats and not the
+// other incidents waiting to be sent. Callers hold mu.
+func (l *Link) evict() {
+	most := 0
+	for _, n := range l.perPrint {
+		most = max(most, n)
+	}
+	for i, b := range l.buf {
+		if l.perPrint[b.fp] == most {
+			l.forget(b)
+			l.buf = append(l.buf[:i], l.buf[i+1:]...)
+			return
+		}
+	}
+}
+
+// forget uncounts a signal taken from the buffer. Callers hold mu.
+func (l *Link) forget(b buffered) {
+	if l.perPrint[b.fp]--; l.perPrint[b.fp] <= 0 {
+		delete(l.perPrint, b.fp)
 	}
 }
 
@@ -717,7 +757,7 @@ func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 	var batch []*healsv1.Signal
 	size, i := batchFraming, 0
 	for ; i < len(l.buf) && len(batch) < n; i++ {
-		sz := len(l.buf[i])
+		sz := len(l.buf[i].enc)
 		if sz > MaxSignalBytes {
 			l.dropped++
 			continue
@@ -727,12 +767,15 @@ func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 			break
 		}
 		s := &healsv1.Signal{}
-		if proto.Unmarshal(l.buf[i], s) != nil {
+		if proto.Unmarshal(l.buf[i].enc, s) != nil {
 			l.dropped++ // encoded here, so it can't happen
 			continue
 		}
 		batch = append(batch, s)
 		size += sz
+	}
+	for _, b := range l.buf[:i] {
+		l.forget(b)
 	}
 	l.buf = l.buf[i:]
 	dropped := l.dropped
@@ -742,22 +785,22 @@ func (l *Link) take(n int) ([]*healsv1.Signal, uint64) {
 
 // putBack returns an unsent batch to the front of the buffer.
 func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
-	enc := make([][]byte, 0, len(batch))
+	back := make([]buffered, 0, len(batch))
 	for _, s := range batch {
 		if b, err := proto.Marshal(s); err == nil {
-			enc = append(enc, b)
+			back = append(back, buffered{b, s.GetFingerprint()})
 		} else {
 			dropped++
 		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.buf = append(enc, l.buf...)
-	l.dropped += dropped
-	if over := len(l.buf) - l.cfg.MaxBuffer; over > 0 {
-		l.buf = l.buf[over:]
-		l.dropped += uint64(over)
+	for _, b := range back {
+		l.perPrint[b.fp]++
 	}
+	l.buf = append(back, l.buf...)
+	l.dropped += dropped
+	l.trim()
 }
 
 // dispatch runs a treatment step when a slot is free, else answers it
