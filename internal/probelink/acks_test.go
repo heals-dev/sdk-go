@@ -245,3 +245,38 @@ func TestGivingUpABatchLogsOutsideTheLock(t *testing.T) {
 		t.Fatalf("the log lines weren't reported: %+v", l.Stats())
 	}
 }
+
+// sink records what is sent.
+type sink struct {
+	linkStream
+	sent []*healsv1.SignalBatch
+}
+
+func (s *sink) Send(m *healsv1.ProbeMessage) error {
+	s.sent = append(s.sent, m.GetSignals())
+	return nil
+}
+
+// After each reconnect only the oldest pending batch uses up a send: the
+// batches behind one the healer can't take are not given up with it.
+func TestOnlyTheOldestBatchUsesUpItsSendsOnReconnect(t *testing.T) {
+	l := New(testConfig("unused"))
+	l.cfg.Log = quiet()
+	l.acks = true
+	for _, id := range []string{"a", "b", "c"} {
+		l.keep(&healsv1.SignalBatch{Signals: []*healsv1.Signal{sig(id)}})
+	}
+	for range MaxBatchSends {
+		if err := l.resendPending(&sink{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.pending[1]; ok {
+		t.Fatal("the oldest batch was never given up")
+	}
+	if len(l.pending) != 2 || l.sends[2] != 1 || l.sends[3] != 1 {
+		t.Fatalf("pending %d, sends %v: the batches behind the oldest used up their sends", len(l.pending), l.sends)
+	}
+}

@@ -12,8 +12,9 @@
 // past it the oldest is given up and reported as dropped. A batch is sent at
 // most MaxBatchSends times: one the healer never acknowledges (it can't
 // store it, and ends the stream instead) is then given up and reported as
-// dropped too, so it can't hold up the link. They live in memory, so a
-// restart of the operator loses them.
+// dropped too, so it can't hold up the link. A reconnect counts only for the
+// oldest pending batch, the one the healer stopped at; those behind it keep
+// their sends. They live in memory, so a restart of the operator loses them.
 //
 // Fairness: one flush sends at most the signals buffered when it started,
 // and treatment results go out first, before and between batches, so a
@@ -775,17 +776,24 @@ func (l *Link) pendingIDs() []uint64 {
 }
 
 // resendPending sends every pending batch again after Welcome. A healer that
-// no longer acknowledges gets them once, without ids.
+// no longer acknowledges gets them once, without ids. Only the oldest is
+// counted as sent again: the healer takes batches in order, so when one ends
+// the stream it is the oldest unacknowledged, and the batches behind it,
+// never taken, must not use up their sends with it.
 func (l *Link) resendPending(stream linkStream) error {
 	l.mu.Lock()
 	defer l.logGivenUp()
 	var batches []*healsv1.SignalBatch
+	counted := false
 	for _, id := range l.pendingIDs() {
 		b := l.pending[id]
 		if !l.acks {
 			b = &healsv1.SignalBatch{Signals: b.GetSignals(), Dropped: b.GetDropped()}
-		} else if !l.again(id) {
-			continue
+		} else if !counted {
+			counted = true
+			if !l.again(id) {
+				continue
+			}
 		}
 		batches = append(batches, b)
 	}

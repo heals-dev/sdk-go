@@ -61,7 +61,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   1 MiB; a signal over 64 KiB encoded is dropped and counted when it is
   reported, so it is never buffered. A batch is sent at most 5 times: one the
   healer never acknowledges is then given up and counted as dropped, so it
-  can't hold up the link. One flush sends at most the signals buffered when
+  can't hold up the link; a reconnect counts only for the oldest pending
+  batch, so the ones behind it are not given up with it. One flush sends at most the signals buffered when
   it started, and treatment results go out first, so a flood of signals
   can't hold back results or heartbeats.
 - **Signal data** is JSON-like and nests at most 16 levels (`MaxDataDepth`;
