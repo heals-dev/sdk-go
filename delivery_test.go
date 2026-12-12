@@ -149,7 +149,7 @@ func TestRefusalsAreSampledAndBadSignaturesBounded(t *testing.T) {
 	lines := &logLines{n: map[string]int{}}
 	e := bumpExecutor(t, key, c, bumpBy(c), slog.New(lines))
 	now := time.Now()
-	e.now = func() time.Time { return now }
+	fakeClocks(e, &now, &now)
 
 	forged := other.treatment(t, nil).GetTreatment().GetEnvelope()
 	for i := range 150 {

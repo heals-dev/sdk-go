@@ -546,7 +546,7 @@ func TestNoReplayAfterARestart(t *testing.T) {
 	env := key.treatment(t, func(s *healsv1.TreatmentStep) { s.IssuedAt = timestamppb.New(issued) }).GetTreatment().GetEnvelope()
 
 	first := newExecutor(cfg, keys, remedies)
-	first.started = issued.Add(-time.Minute) // running before the step was issued
+	first.mono = func() time.Duration { return 2 * time.Minute } // running before the step was issued
 	if r := first.handle(context.Background(), "checkout", "s", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
 		t.Fatalf("first run: %v", r)
 	}
@@ -747,7 +747,7 @@ func TestUndoValuesAreBoundedByCountAndAge(t *testing.T) {
 	e := newExecutor(Config{Patient: "checkout", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
 	e.maxUndo = 2
 	clock := time.Now()
-	e.now = func() time.Time { return clock }
+	fakeClocks(e, &clock, &clock)
 	at := func(s *healsv1.TreatmentStep) {
 		s.IssuedAt, s.ExpiresAt = timestamppb.New(clock), timestamppb.New(clock.Add(time.Minute))
 	}

@@ -43,7 +43,13 @@ type executor struct {
 	perMin   int
 	timeout  time.Duration
 	log      *slog.Logger
-	now      func() time.Time
+	// now is the wall clock: step times are compared with it as it is, never
+	// with a ratchet, so one wrong reading lasts only while the clock is
+	// wrong. mono is the time elapsed on the monotonic clock since the
+	// executor was created: every window (nonces, rate limits, undo age) is
+	// kept on it, so no step of the wall clock, back or forward, moves them.
+	now  func() time.Time
+	mono func() time.Duration
 
 	// kill is the local kill switch: atomic, so turning it on never waits
 	// for a running step. handle reads it at admission and again right
@@ -51,17 +57,16 @@ type executor struct {
 	kill atomic.Bool
 
 	mu sync.Mutex
-	// latest is the latest time a step was handled at. The time handle
-	// goes by never moves back past it: a nonce is forgotten once that time
-	// is past its expiry, so a wall clock stepped back (NTP, a VM resume)
-	// must not make its step fresh again.
-	latest time.Time
-	nonces map[string]time.Time
-	// started is when nonces was created: steps issued before it are
-	// refused, so a restart (an empty store) can't readmit a step that ran.
-	started time.Time
-	recent  []time.Time
-	badSigs []time.Time // bad signatures (see wasted) in the last minute
+	// nonces holds the nonces of steps seen, until maxNonceAge after they
+	// came (on mono): past it the step has surely expired. A nonce forgotten
+	// raises forgottenUntil to its step's expires_at, and admission refuses
+	// any step that expires at or before it as a replay; that is a time the
+	// healer signed, so a wall clock stepped back can't make a forgotten
+	// step fresh again, and one stepped forward can't lock steps out.
+	nonces         map[string]seenNonce
+	forgottenUntil time.Time
+	recent         []time.Duration // on mono
+	badSigs        []time.Duration // bad signatures (see wasted) in the last minute, on mono
 	// refusals counts refused steps: the first and every 100th is logged, so
 	// a peer can't flood the service log with them.
 	refusals uint64
@@ -77,15 +82,24 @@ type executor struct {
 type undoEntry struct {
 	remedy string
 	undo   any
-	at     time.Time
+	at     time.Duration // on mono
 	seq    uint64
 }
+
+type seenNonce struct {
+	at      time.Duration // on mono
+	expires time.Time     // the step's expires_at
+}
+
+// maxNonceAge is how long a nonce is kept: past it, its step is past
+// expires_at + Skew on any clock that agrees with the healer's within Skew.
+const maxNonceAge = admission.MaxLifetime + 2*admission.Skew
 
 func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]Remedy) *executor {
 	e := &executor{
 		keys: keys, remedies: remedies, patient: cfg.Patient, perMin: cfg.MaxTreatmentsPerMinute,
-		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now,
-		nonces: map[string]time.Time{}, started: time.Now(), undo: map[string]undoEntry{}, late: map[string]bool{},
+		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now, mono: sinceNow(),
+		nonces: map[string]seenNonce{}, undo: map[string]undoEntry{}, late: map[string]bool{},
 		maxUndo: maxUndo,
 	}
 	e.kill.Store(cfg.KillSwitch)
@@ -96,6 +110,12 @@ func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]
 		e.timeout = 10 * time.Second
 	}
 	return e
+}
+
+// sinceNow is the monotonic time elapsed since it was called.
+func sinceNow() func() time.Duration {
+	start := time.Now()
+	return func() time.Duration { return time.Since(start) }
 }
 
 func (e *executor) setKillSwitch(on bool) { e.kill.Store(on) }
@@ -111,24 +131,25 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	if ctx.Err() != nil {
 		return e.refuse(env, nil, admission.Replay, "its session ended")
 	}
-	// The wall clock (step times are compared with it), never behind latest.
-	now := e.now().Round(0)
-	if now.Before(e.latest) {
-		now = e.latest
-	}
-	e.latest = now
-	e.prune(now)
+	// The wall clock as it is (step times are compared with it), and the
+	// monotonic time that every window is kept on.
+	now, mono := e.now().Round(0), e.mono()
+	e.prune(mono)
 	if len(e.badSigs) >= maxBadSignatures {
 		return e.refuse(env, nil, admission.RateLimited, "too many bad signatures; not verified")
 	}
 
 	var params map[string]any
 	step, reason := admission.Admit(env, admission.Context{
-		Keys:           e.keys,
-		Patient:        patient,
-		Now:            now,
-		StoreStartedAt: e.started,
+		Keys:    e.keys,
+		Patient: patient,
+		Now:     now,
+		// When the store started, on today's wall clock: the wall clock now
+		// less the monotonic time since. It follows a corrected clock, so a
+		// clock that was ahead at start doesn't refuse every step after.
+		StoreStartedAt: now.Add(-mono),
 		SessionID:      session,
+		ForgottenUntil: e.forgottenUntil,
 		SeenNonce:      func(n []byte) bool { _, seen := e.nonces[hex.EncodeToString(n)]; return seen },
 		Registered:     func(name string) bool { _, ok := e.remedies[name]; return ok },
 		KillSwitch:     e.kill.Load(),
@@ -141,21 +162,21 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	// A step refused past the session check spends its nonce as well: sent
 	// again later in the session, it is a replay, not a second chance.
 	if step != nil && admission.SpendsNonce(reason) {
-		e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
+		e.nonces[hex.EncodeToString(step.GetNonce())] = seenNonce{at: mono, expires: step.GetExpiresAt().AsTime()}
 	}
 	if wasted(reason) {
-		e.badSigs = append(e.badSigs, now)
+		e.badSigs = append(e.badSigs, mono)
 	}
 	// Validation ran (the step was within the limit): it counts towards the
 	// limit like a step that ran, so refused params can't repeat validate
 	// work (or leave hung validate goroutines) faster than steps may run.
 	if reason == admission.InvalidParams {
-		e.recent = append(e.recent, now)
+		e.recent = append(e.recent, mono)
 	}
 	if reason != "" {
 		return e.refuse(env, step, reason, "")
 	}
-	e.recent = append(e.recent, now)
+	e.recent = append(e.recent, mono)
 	// Validation may have taken a while: the switch is read again right
 	// before the remedy (or rollback) runs.
 	if e.kill.Load() {
@@ -375,7 +396,7 @@ func (e *executor) keepUndo(ref, remedy string, undo any) {
 		delete(e.undo, oldest)
 	}
 	e.undoSeq++
-	e.undo[ref] = undoEntry{remedy: remedy, undo: undo, at: e.now(), seq: e.undoSeq}
+	e.undo[ref] = undoEntry{remedy: remedy, undo: undo, at: e.mono(), seq: e.undoSeq}
 }
 
 // safe runs a remedy with its deadline; a panic or an overrun is an error,
@@ -412,25 +433,28 @@ func rejected(env *healsv1.SignedEnvelope, step *healsv1.TreatmentStep, reason a
 	}
 }
 
-func (e *executor) prune(now time.Time) {
-	for n, until := range e.nonces {
-		if now.After(until) {
+func (e *executor) prune(mono time.Duration) {
+	for n, seen := range e.nonces {
+		if mono-seen.at > maxNonceAge {
 			delete(e.nonces, n)
+			if seen.expires.After(e.forgottenUntil) {
+				e.forgottenUntil = seen.expires
+			}
 		}
 	}
-	e.recent = lastMinute(e.recent, now)
-	e.badSigs = lastMinute(e.badSigs, now)
+	e.recent = lastMinute(e.recent, mono)
+	e.badSigs = lastMinute(e.badSigs, mono)
 	for r, u := range e.undo {
-		if now.Sub(u.at) >= undoTTL {
+		if mono-u.at >= undoTTL {
 			delete(e.undo, r)
 		}
 	}
 }
 
-func lastMinute(ts []time.Time, now time.Time) []time.Time {
+func lastMinute(ts []time.Duration, mono time.Duration) []time.Duration {
 	kept := ts[:0]
 	for _, t := range ts {
-		if now.Sub(t) < time.Minute {
+		if mono-t < time.Minute {
 			kept = append(kept, t)
 		}
 	}

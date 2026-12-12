@@ -90,12 +90,18 @@ type Context struct {
 	// issued for another session, or for none, is a replay: a restart or a
 	// reconnect starts a new session, so a captured step can't run again,
 	// whatever its times say (protocol 1.3). Empty admits nothing.
-	SessionID    string
-	SeenNonce    func(nonce []byte) bool
-	Registered   func(remedy string) bool
-	KillSwitch   bool
-	WithinLimits func(step *healsv1.TreatmentStep) bool
-	Validate     func(step *healsv1.TreatmentStep) error
+	SessionID string
+	// ForgottenUntil is the latest expires_at of a step whose nonce the
+	// store has forgotten. A step that expires at or before it is a replay:
+	// its nonce may have been forgotten, whatever the clock says now. It is
+	// a time the healer signed, so a wrong local clock can't move it. The
+	// zero time sets no bound.
+	ForgottenUntil time.Time
+	SeenNonce      func(nonce []byte) bool
+	Registered     func(remedy string) bool
+	KillSwitch     bool
+	WithinLimits   func(step *healsv1.TreatmentStep) bool
+	Validate       func(step *healsv1.TreatmentStep) error
 }
 
 // Admit runs every check in order. It returns the decoded step and an empty
@@ -111,7 +117,7 @@ func Admit(env *healsv1.SignedEnvelope, ctx Context) (*healsv1.TreatmentStep, Re
 		return step, Expired
 	case ctx.SessionID == "" || step.GetSessionId() != ctx.SessionID:
 		return step, Replay
-	case ctx.SeenNonce(step.GetNonce()):
+	case ctx.SeenNonce(step.GetNonce()) || !step.GetExpiresAt().AsTime().After(ctx.ForgottenUntil):
 		return step, Replay
 	case !ctx.Registered(step.GetRemedy()):
 		return step, UnknownRemedy
