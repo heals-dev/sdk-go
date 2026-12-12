@@ -9,8 +9,21 @@
 // BatchAck. After a reconnect pending batches are sent again, oldest first;
 // an ack with retry sends the batch again at the next heartbeat. The healer
 // ignores signals it already has. Pending batches are bounded (MaxPending):
-// past it the oldest is given up and reported as dropped. They live in
-// memory, so a restart of the operator loses them.
+// past it the oldest is given up and reported as dropped. A batch is sent at
+// most MaxBatchSends times: one the healer never acknowledges (it can't
+// store it, and ends the stream instead) is then given up and reported as
+// dropped too, so it can't hold up the link. They live in memory, so a
+// restart of the operator loses them.
+//
+// Fairness: one flush sends at most the signals buffered when it started,
+// and treatment results go out first, before and between batches, so a
+// flood of signals can't hold back results, heartbeats or retries.
+//
+// Treatment results: a result goes out on the session its step arrived on,
+// the only session the healer takes it from. A step that finishes after its
+// session ended, or whose result was still queued then, is handed to
+// Config.Undelivered (the executor logs it and rolls an applied step back
+// locally): the healer marks such a step unknown and freezes the patient.
 //
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
 // 1.3, hybrid post-quantum key exchange); its certificate names the probe
@@ -54,16 +67,24 @@ const ProtocolVersion = "1.3"
 // SendTimeout (a healer that stops reading, or withholds flow-control window,
 // ends the session like a lost connection, and the link reconnects with
 // backoff); a signal over MaxSignalBytes once encoded is dropped and counted
-// when it is enqueued; a batch carries at most MaxBatchBytes; a message from
-// the healer may be at most MaxRecvBytes.
+// when it is enqueued; a batch carries at most MaxBatchBytes, and is sent at
+// most MaxBatchSends times; a message from the healer may be at most
+// MaxRecvBytes. A treatment step needs a few KiB (the healer caps params at
+// 4 KiB of JSON), and the limit bounds what one message from a healer
+// without the signing key can make the service allocate when it is decoded.
 const (
 	ConnectTimeout = 10 * time.Second
 	WelcomeTimeout = 10 * time.Second
 	SendTimeout    = 10 * time.Second
 	MaxSignalBytes = 64 << 10
 	MaxBatchBytes  = 1 << 20
-	MaxRecvBytes   = 4 << 20
+	MaxBatchSends  = 5
+	MaxRecvBytes   = 64 << 10
 )
+
+// maxRefusalsQueued is how many busy refusals may wait to be sent; past it
+// one is dropped and counted (the healer times the step out).
+const maxRefusalsQueued = 8
 
 // MaxTreatments is how many treatment steps may be in flight (the executor
 // runs them one at a time). A request past
@@ -96,6 +117,10 @@ type Config struct {
 	// treatment is answered as refused.
 	Remedies []*healsv1.RemedyDescriptor
 	Treat    func(ctx context.Context, patient, session string, env *healsv1.SignedEnvelope) *healsv1.TreatmentResult
+
+	// Undelivered gets the result of a step that ran but whose session ended
+	// before the result was sent (the link has logged it). Optional.
+	Undelivered func(*healsv1.TreatmentResult)
 }
 
 // Link is one patient's connection to the healer.
@@ -114,6 +139,7 @@ type Link struct {
 	nextBatch uint64
 	pending   map[uint64]*healsv1.SignalBatch
 	resend    map[uint64]bool
+	sends     map[uint64]int // how many times each pending batch was sent
 
 	// slots holds one token for each treatment step running (MaxTreatments).
 	slots chan struct{}
@@ -194,7 +220,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, slots: make(chan struct{}, MaxTreatments)}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]*healsv1.SignalBatch{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, slots: make(chan struct{}, MaxTreatments)}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
@@ -335,8 +361,14 @@ func (l *Link) session(ctx context.Context) error {
 
 	recvErr := make(chan error, 1)
 	// Treatment results go out through the main loop: a gRPC stream must not
-	// be written from two goroutines.
-	results := make(chan *healsv1.TreatmentResult, 8)
+	// be written from two goroutines. Whatever is still queued when the
+	// session ends was never sent.
+	results := newOutbox()
+	defer func() {
+		for _, it := range results.close() {
+			go l.undelivered(it) // it may roll back: the link doesn't wait
+		}
+	}()
 	go func() {
 		for {
 			m, err := stream.Recv()
@@ -359,17 +391,17 @@ func (l *Link) session(ctx context.Context) error {
 	defer beat.Stop()
 
 	for {
+		// Results first, whatever else is due.
+		if err := l.sendResults(out, results); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			_ = stream.CloseSend()
 			return ctx.Err()
 		case err := <-recvErr:
 			return err
-		case res := <-results:
-			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: res}}
-			if err := out.Send(msg); err != nil {
-				return err
-			}
+		case <-results.ready:
 		case <-beat.C:
 			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{At: timestamppb.Now()}}}
 			if err := out.Send(msg); err != nil {
@@ -379,7 +411,7 @@ func (l *Link) session(ctx context.Context) error {
 				return err
 			}
 		case <-flush.C:
-			if err := l.flush(out, maxBatch); err != nil {
+			if err := l.flush(out, maxBatch, func() error { return l.sendResults(out, results) }); err != nil {
 				return err
 			}
 		}
@@ -410,9 +442,35 @@ func (b bounded) Send(m *healsv1.ProbeMessage) error {
 	return err
 }
 
-func (l *Link) flush(stream linkStream, maxBatch int) error {
+// sendResults sends every queued treatment result. One whose send fails
+// may or may not have reached the healer: it is logged, not handed on.
+func (l *Link) sendResults(stream linkStream, box *outbox) error {
+	for _, it := range box.take() {
+		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: it.res}}
+		err := stream.Send(msg)
+		it.done()
+		if err != nil {
+			if ran(it.res) {
+				l.cfg.Log.Warn("heals: treatment result may not have reached the healer", resultAttrs(l.cfg.Patient, it.res)...)
+			}
+			for _, rest := range box.take() {
+				go l.undelivered(rest)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// flush sends what is buffered, in batches: at most the signals buffered
+// when it started, so a steady flood can't keep it from returning, and
+// between batches whatever between sends (the queued results).
+func (l *Link) flush(stream linkStream, maxBatch int, between func() error) error {
+	l.mu.Lock()
+	left := len(l.buf)
+	l.mu.Unlock()
 	for {
-		batch, dropped := l.take(maxBatch)
+		batch, dropped := l.take(min(maxBatch, left))
 		if len(batch) == 0 && dropped == 0 {
 			return nil
 		}
@@ -428,6 +486,12 @@ func (l *Link) flush(stream linkStream, maxBatch int) error {
 		l.mu.Lock()
 		l.sent += uint64(len(batch))
 		l.mu.Unlock()
+		if left -= len(batch); left <= 0 {
+			return nil
+		}
+		if err := between(); err != nil {
+			return err
+		}
 	}
 }
 
@@ -469,34 +533,120 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 }
 
 // dispatch runs a treatment step when a slot is free, else answers it
-// REJECTED (rate_limited) at once. Results are handed over only while the
-// session lives: after it ends nothing waits on a reader that is gone.
-func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.SignedEnvelope, results chan<- *healsv1.TreatmentResult) {
-	deliver := func(r *healsv1.TreatmentResult) {
-		select {
-		case results <- r:
-		case <-sctx.Done():
-		}
-	}
+// REJECTED (rate_limited) at once. A step holds its slot until its result is
+// sent (or handed on as undelivered), so results waiting to go out are
+// bounded by MaxTreatments. A result is queued only while its session
+// lives: after it ends the result is undelivered, never waits for a reader.
+func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.SignedEnvelope, results *outbox) {
 	select {
 	case l.slots <- struct{}{}:
 	default:
 		// Refused inline: no goroutine per refusal, and never a wait. When the
-		// result queue is full the refusal is dropped and counted.
+		// refusals queued reach maxRefusalsQueued it is dropped and counted.
 		if n := l.refused.Add(1); n == 1 || n%100 == 0 {
 			l.cfg.Log.Warn("treatment refused: too many in flight", "patient", l.cfg.Patient, "max", MaxTreatments, "refused", n)
 		}
-		select {
-		case results <- busy(env):
-		default:
+		if !results.refusal(busy(env)) {
 			l.refusedUnsent.Add(1)
 		}
 		return
 	}
 	go func() {
-		defer func() { <-l.slots }()
-		deliver(l.treat(sctx, session, env))
+		it := queued{res: l.treat(sctx, session, env), done: func() { <-l.slots }}
+		if !results.put(it) {
+			l.undelivered(it)
+		}
 	}()
+}
+
+// undelivered handles a result that never went out: logged when its step
+// ran, then handed to Config.Undelivered; its slot is freed after that.
+func (l *Link) undelivered(it queued) {
+	defer it.done()
+	if !ran(it.res) {
+		return
+	}
+	l.cfg.Log.Warn("heals: treatment result not delivered: its session ended", resultAttrs(l.cfg.Patient, it.res)...)
+	if l.cfg.Undelivered != nil {
+		l.cfg.Undelivered(it.res)
+	}
+}
+
+// ran reports whether a result is for a step that ran (not one refused).
+func ran(r *healsv1.TreatmentResult) bool {
+	return r.GetOutcome() != healsv1.Outcome_OUTCOME_REJECTED
+}
+
+func resultAttrs(patient string, r *healsv1.TreatmentResult) []any {
+	return []any{"patient", patient, "treatment", LogString(r.GetTreatmentId()), "step", r.GetStepIndex(),
+		"outcome", r.GetOutcome(), "undo_ref", LogString(r.GetUndoRef())}
+}
+
+// queued is a result waiting to be sent; done frees what it holds.
+type queued struct {
+	res  *healsv1.TreatmentResult
+	done func()
+}
+
+// outbox holds one session's treatment results until its main loop sends
+// them. Once closed (the session ended) it takes nothing more.
+type outbox struct {
+	ready chan struct{} // signalled when something is put
+
+	mu      sync.Mutex
+	closed  bool
+	items   []queued
+	refused int // busy refusals among items
+}
+
+func newOutbox() *outbox { return &outbox{ready: make(chan struct{}, 1)} }
+
+// put queues a step's result; false once the session has ended.
+func (o *outbox) put(it queued) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return false
+	}
+	o.items = append(o.items, it)
+	o.signal()
+	return true
+}
+
+// refusal queues a busy refusal unless maxRefusalsQueued already wait.
+func (o *outbox) refusal(r *healsv1.TreatmentResult) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed || o.refused >= maxRefusalsQueued {
+		return false
+	}
+	o.refused++
+	o.items = append(o.items, queued{res: r, done: func() {}})
+	o.signal()
+	return true
+}
+
+func (o *outbox) signal() {
+	select {
+	case o.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (o *outbox) take() []queued {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	items := o.items
+	o.items, o.refused = nil, 0
+	return items
+}
+
+// close takes what is left and refuses anything more.
+func (o *outbox) close() []queued {
+	o.mu.Lock()
+	o.closed = true
+	o.mu.Unlock()
+	return o.take()
 }
 
 // busy answers a step refused because MaxTreatments are running. The ids
@@ -543,14 +693,33 @@ func (l *Link) keep(b *healsv1.SignalBatch) bool {
 	b.BatchId = l.nextBatch
 	l.nextBatch++
 	l.pending[b.BatchId] = b
+	l.sends[b.BatchId] = 1
 	if len(l.pending) > l.cfg.MaxPending {
-		oldest := l.pendingIDs()[0]
-		gone := l.pending[oldest]
-		delete(l.pending, oldest)
-		delete(l.resend, oldest)
-		l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
-		l.cfg.Log.Warn("no ack for batch; signals dropped", "patient", l.cfg.Patient, "batch", oldest, "signals", len(gone.GetSignals()))
+		l.giveUp(l.pendingIDs()[0])
 	}
+	return true
+}
+
+// giveUp drops a pending batch and counts its signals as dropped. Callers
+// hold mu.
+func (l *Link) giveUp(id uint64) {
+	gone := l.pending[id]
+	delete(l.pending, id)
+	delete(l.resend, id)
+	sends := l.sends[id]
+	delete(l.sends, id)
+	l.dropped += uint64(len(gone.GetSignals())) + gone.GetDropped()
+	l.cfg.Log.Warn("no ack for batch; signals dropped", "patient", l.cfg.Patient, "batch", id, "signals", len(gone.GetSignals()), "sends", sends)
+}
+
+// again counts one more send of a pending batch; false (and the batch given
+// up) when it has had MaxBatchSends already. Callers hold mu.
+func (l *Link) again(id uint64) bool {
+	if l.sends[id] >= MaxBatchSends {
+		l.giveUp(id)
+		return false
+	}
+	l.sends[id]++
 	return true
 }
 
@@ -566,6 +735,7 @@ func (l *Link) ack(a *healsv1.BatchAck) {
 	}
 	delete(l.pending, a.GetBatchId())
 	delete(l.resend, a.GetBatchId())
+	delete(l.sends, a.GetBatchId())
 }
 
 // pendingIDs, oldest first. Callers hold mu.
@@ -587,11 +757,13 @@ func (l *Link) resendPending(stream linkStream) error {
 		b := l.pending[id]
 		if !l.acks {
 			b = &healsv1.SignalBatch{Signals: b.GetSignals(), Dropped: b.GetDropped()}
+		} else if !l.again(id) {
+			continue
 		}
 		batches = append(batches, b)
 	}
 	if !l.acks {
-		l.pending = map[uint64]*healsv1.SignalBatch{}
+		l.pending, l.sends = map[uint64]*healsv1.SignalBatch{}, map[uint64]int{}
 	}
 	l.resend = map[uint64]bool{}
 	l.mu.Unlock()
@@ -602,7 +774,7 @@ func (l *Link) resendRetries(stream linkStream) error {
 	l.mu.Lock()
 	var batches []*healsv1.SignalBatch
 	for _, id := range l.pendingIDs() {
-		if l.resend[id] {
+		if l.resend[id] && l.again(id) {
 			batches = append(batches, l.pending[id])
 		}
 	}

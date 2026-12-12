@@ -1,0 +1,239 @@
+package heals
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/heals-dev/sdk-go/internal/admission"
+	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
+)
+
+func bumpExecutor(t *testing.T, key healerKey, c *counter, apply func(context.Context, map[string]any) (any, error), log *slog.Logger) *executor {
+	t.Helper()
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	remedies := map[string]Remedy{"bump": {Name: "bump", Description: "x", Reversibility: Reversible,
+		Apply: apply,
+		Rollback: func(_ context.Context, undo any) error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.n -= undo.(int)
+			return nil
+		}}}
+	return newExecutor(Config{Patient: "checkout", RemedyTimeout: 100 * time.Millisecond, Log: log}, keys, remedies)
+}
+
+func bumpBy(c *counter) func(context.Context, map[string]any) (any, error) {
+	return func(context.Context, map[string]any) (any, error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.n += 2
+		return 2, nil
+	}
+}
+
+// An applied step whose result never reached the healer is rolled back
+// here: the healer can't, without its undo_ref.
+func TestAnUndeliveredAppliedStepIsRolledBackLocally(t *testing.T) {
+	key := newKey(t)
+	c := &counter{}
+	e := bumpExecutor(t, key, c, bumpBy(c), nil)
+	res := e.handle(context.Background(), "checkout", "s", key.treatment(t, nil).GetTreatment().GetEnvelope())
+	if res.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED || c.get() != 2 {
+		t.Fatalf("apply: %v, count %d", res, c.get())
+	}
+	e.undelivered(res)
+	if c.get() != 0 {
+		t.Fatalf("count %d after an undelivered apply, want it rolled back", c.get())
+	}
+	// The undo is used up: the healer can't roll it back a second time.
+	if _, ok := e.undo[res.GetUndoRef()]; ok {
+		t.Fatal("the undo is still kept")
+	}
+
+	// With the kill switch on nothing runs, a local rollback included.
+	res = e.handle(context.Background(), "checkout", "s", key.treatment(t, nil).GetTreatment().GetEnvelope())
+	e.setKillSwitch(true)
+	e.undelivered(res)
+	if c.get() != 2 {
+		t.Fatalf("count %d: rolled back with the kill switch on", c.get())
+	}
+}
+
+// A remedy that overran is reported FAILED with an undo_ref; when that
+// result is undelivered, the remedy is rolled back as soon as it completes.
+func TestAnUndeliveredLateRemedyIsRolledBackWhenItCompletes(t *testing.T) {
+	key := newKey(t)
+	c := &counter{}
+	release := make(chan struct{})
+	slow := func(ctx context.Context, p map[string]any) (any, error) {
+		<-release
+		return bumpBy(c)(ctx, p)
+	}
+	e := bumpExecutor(t, key, c, slow, nil)
+	res := e.handle(context.Background(), "checkout", "s", key.treatment(t, nil).GetTreatment().GetEnvelope())
+	if res.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || res.GetUndoRef() == "" {
+		t.Fatalf("overrun: %v", res)
+	}
+	e.undelivered(res)
+	close(release)
+	waitFor(t, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return len(e.late) == 0
+	})
+	if c.get() != 0 {
+		t.Fatalf("count %d: the late remedy was kept, not rolled back", c.get())
+	}
+}
+
+// A remedy that started runs to its end even if its session ends
+// meanwhile: its result is then undelivered and rolled back, not cut short.
+func TestARunningRemedyIsNotCancelledWithItsSession(t *testing.T) {
+	key := newKey(t)
+	c := &counter{}
+	sctx, end := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	apply := func(ctx context.Context, p map[string]any) (any, error) {
+		close(started)
+		time.Sleep(30 * time.Millisecond)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return bumpBy(c)(ctx, p)
+	}
+	e := bumpExecutor(t, key, c, apply, nil)
+	go func() { <-started; end() }()
+	res := e.handle(sctx, "checkout", "s", key.treatment(t, nil).GetTreatment().GetEnvelope())
+	if res.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("a remedy whose session ended while it ran: %v", res)
+	}
+}
+
+// logLines counts log records by message.
+type logLines struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (l *logLines) Enabled(context.Context, slog.Level) bool { return true }
+func (l *logLines) WithAttrs([]slog.Attr) slog.Handler       { return l }
+func (l *logLines) WithGroup(string) slog.Handler            { return l }
+func (l *logLines) Handle(_ context.Context, r slog.Record) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.n[r.Message]++
+	return nil
+}
+
+// Refusals are logged sampled, and past maxBadSignatures bad signatures in
+// a minute a step is refused before its signature is checked.
+func TestRefusalsAreSampledAndBadSignaturesBounded(t *testing.T) {
+	key, other := newKey(t), newKey(t)
+	c := &counter{}
+	lines := &logLines{n: map[string]int{}}
+	e := bumpExecutor(t, key, c, bumpBy(c), slog.New(lines))
+	now := time.Now()
+	e.now = func() time.Time { return now }
+
+	forged := other.treatment(t, nil).GetTreatment().GetEnvelope()
+	for i := range 150 {
+		r := e.handle(context.Background(), "checkout", "s", forged)
+		want := healsv1.RejectReason_REJECT_REASON_BAD_SIGNATURE
+		if i >= maxBadSignatures {
+			want = healsv1.RejectReason_REJECT_REASON_RATE_LIMITED
+		}
+		if r.GetRejectReason() != want {
+			t.Fatalf("step %d: %v, want %v", i, r.GetRejectReason(), want)
+		}
+	}
+	if n := lines.n["heals: treatment refused"]; n != 2 {
+		t.Fatalf("%d refusal lines for 150 refusals, want 2 (the 1st and the 100th)", n)
+	}
+	// Even a good step waits for the minute to pass.
+	if r := e.handle(context.Background(), "checkout", "s", key.treatment(t, nil).GetTreatment().GetEnvelope()); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_RATE_LIMITED {
+		t.Fatalf("good step during the flood: %v", r)
+	}
+	now = now.Add(time.Minute + time.Second)
+	if r := e.handle(context.Background(), "checkout", "s", key.treatment(t, nil).GetTreatment().GetEnvelope()); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("good step a minute later: %v", r)
+	}
+}
+
+type panickyErr struct{}
+
+func (panickyErr) Error() string { panic("no text") }
+
+// A remedy error whose text can't be rendered is still a failure, never a
+// crash of the service.
+func TestAnErrorWhoseTextPanicsIsAFailure(t *testing.T) {
+	key := newKey(t)
+	c := &counter{}
+	e := bumpExecutor(t, key, c, func(context.Context, map[string]any) (any, error) { return nil, panickyErr{} }, nil)
+	res := e.handle(context.Background(), "checkout", "s", key.treatment(t, nil).GetTreatment().GetEnvelope())
+	if res.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || !strings.Contains(res.GetDetail(), "PANIC") {
+		t.Fatalf("got %v", res)
+	}
+	// Crash renders the error the same way: the caller's error handler
+	// doesn't panic either.
+	p, err := New(Config{Patient: "checkout", Healer: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Crash("worker", "orders", panickyErr{})
+}
+
+// NUL never goes out in signal text, keys included, and data nests at most
+// MaxDataDepth levels.
+func TestSignalTextHasNoNULAndDataIsBoundedInDepth(t *testing.T) {
+	p, err := New(Config{Patient: "checkout", Healer: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := p.wire(Signal{Kind: "crash\x00", Source: "w\x00", Subject: "s\x00",
+		Data: map[string]any{"k\x00": "v\x00", "l": []any{"a\x00", map[string]any{"b": "c\x00"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := w.String()
+	if strings.Contains(text, "\x00") || strings.Contains(text, `\x00`) || strings.Contains(text, `\000`) {
+		t.Fatalf("NUL in %s", text)
+	}
+	if w.GetSubject() != "s�" || w.GetData().GetFields()["k�"].GetStringValue() != "v�" {
+		t.Fatalf("subject %q data %v", w.GetSubject(), w.GetData())
+	}
+
+	nest := func(levels int) map[string]any {
+		m := map[string]any{"leaf": 1}
+		for range levels - 1 {
+			m = map[string]any{"in": m}
+		}
+		return m
+	}
+	if _, err := p.wire(Signal{Kind: "k", Source: "s", Data: nest(MaxDataDepth)}); err != nil {
+		t.Fatalf("data %d levels deep: %v", MaxDataDepth, err)
+	}
+	if _, err := p.wire(Signal{Kind: "k", Source: "s", Data: nest(MaxDataDepth + 1)}); err == nil {
+		t.Fatalf("data %d levels deep was taken", MaxDataDepth+1)
+	}
+	list := map[string]any{"l": []any{}}
+	cur := list
+	for range MaxDataDepth - 1 {
+		next := map[string]any{"l": []any{}}
+		cur["l"] = []any{next}
+		cur = next
+	}
+	if _, err := p.wire(Signal{Kind: "k", Source: "s", Data: list}); err == nil {
+		t.Fatalf("lists past the depth were taken: %v", err)
+	}
+}

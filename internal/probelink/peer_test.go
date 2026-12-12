@@ -128,7 +128,7 @@ func (forgingHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessag
 	if _, err := stream.Recv(); err != nil {
 		return nil
 	}
-	r := &healsv1.Refusal{Reason: forged, Detail: strings.Repeat("A", 100_000)}
+	r := &healsv1.Refusal{Reason: forged, Detail: strings.Repeat("A", 10_000)}
 	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Refusal{Refusal: r}})
 	return nil
 }

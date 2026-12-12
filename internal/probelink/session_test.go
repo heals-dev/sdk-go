@@ -205,6 +205,7 @@ func TestBatchesAreBoundedInBytes(t *testing.T) {
 type hugeHealer struct {
 	healsv1.UnimplementedProbeLinkServer
 	hellos chan *healsv1.Hello
+	size   int // of the query name; default MaxRecvBytes+1
 }
 
 func (h *hugeHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
@@ -215,7 +216,11 @@ func (h *hugeHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessag
 	h.hellos <- msg.GetHello()
 	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "big"), MaxBatchSize: 10, HeartbeatSeconds: 60}
 	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
-	q := &healsv1.Query{QueryId: "q", Name: strings.Repeat("x", MaxRecvBytes+1)}
+	size := h.size
+	if size == 0 {
+		size = MaxRecvBytes + 1
+	}
+	q := &healsv1.Query{QueryId: "q", Name: strings.Repeat("x", size)}
 	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Query{Query: q}})
 	<-stream.Context().Done()
 	return nil

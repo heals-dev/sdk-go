@@ -135,7 +135,7 @@ func (p *Probe) Start(ctx context.Context) {
 	}
 	p.link = link.New(link.Config{
 		Addr: p.cfg.Healer, Patient: p.cfg.Patient, ProbeVersion: Version, ProbeKind: "sdk-go",
-		TLS: p.cfg.TLS, Log: p.cfg.Log, Remedies: descs, Treat: p.exec.handle,
+		TLS: p.cfg.TLS, Log: p.cfg.Log, Remedies: descs, Treat: p.exec.handle, Undelivered: p.exec.undelivered,
 		FlushEvery: p.cfg.FlushEvery, MaxBuffer: p.cfg.MaxBuffer, MaxPending: p.cfg.MaxPending,
 		MinBackoff: p.cfg.MinBackoff, MaxBackoff: p.cfg.MaxBackoff,
 	})

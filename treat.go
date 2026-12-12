@@ -26,6 +26,12 @@ const (
 	undoTTL = 24 * time.Hour
 )
 
+// maxBadSignatures is how many steps with a bad signature are verified in a
+// minute. Past it a step is refused (rate_limited) before its signature is
+// checked, until the minute has passed: a peer without the signing key
+// can't keep the service busy verifying.
+const maxBadSignatures = 10
+
 // executor admits and runs treatment steps, one at a time.
 type executor struct {
 	keys     map[string]admission.Key
@@ -47,7 +53,15 @@ type executor struct {
 	// refused, so a restart (an empty store) can't readmit a step that ran.
 	started time.Time
 	recent  []time.Time
-	undo    map[string]undoEntry
+	badSigs []time.Time // bad signatures in the last minute
+	// refusals counts refused steps: the first and every 100th is logged, so
+	// a peer can't flood the service log with them.
+	refusals uint64
+	undo     map[string]undoEntry
+	// late holds the undo refs of remedies that overran and may still
+	// complete: true once their result was undelivered, so the undo is
+	// rolled back locally as it lands instead of kept.
+	late    map[string]bool
 	undoSeq uint64 // insertion order of undo entries: the lowest is the oldest
 	maxUndo int    // maxUndo; a field so tests can lower it
 }
@@ -63,7 +77,7 @@ func newExecutor(cfg Config, keys map[string]admission.Key, remedies map[string]
 	e := &executor{
 		keys: keys, remedies: remedies, patient: cfg.Patient, perMin: cfg.MaxTreatmentsPerMinute,
 		timeout: cfg.RemedyTimeout, log: cfg.Log, now: time.Now,
-		nonces: map[string]time.Time{}, started: time.Now(), undo: map[string]undoEntry{},
+		nonces: map[string]time.Time{}, started: time.Now(), undo: map[string]undoEntry{}, late: map[string]bool{},
 		maxUndo: maxUndo,
 	}
 	e.kill.Store(cfg.KillSwitch)
@@ -87,11 +101,13 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if ctx.Err() != nil {
-		e.log.Warn("heals: treatment refused: its session ended", "reason", admission.Replay)
-		return rejected(env, nil, admission.Replay)
+		return e.refuse(env, nil, admission.Replay, "its session ended")
 	}
 	now := e.now()
 	e.prune(now)
+	if len(e.badSigs) >= maxBadSignatures {
+		return e.refuse(env, nil, admission.RateLimited, "too many bad signatures; not verified")
+	}
 
 	var params map[string]any
 	step, reason := admission.Admit(env, admission.Context{
@@ -114,27 +130,85 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	if step != nil && admission.SpendsNonce(reason) {
 		e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
 	}
+	if reason == admission.BadSignature {
+		e.badSigs = append(e.badSigs, now)
+	}
 	if reason != "" {
-		e.log.Warn("heals: treatment refused", "reason", reason)
-		return rejected(env, step, reason)
+		return e.refuse(env, step, reason, "")
 	}
 	e.recent = append(e.recent, now)
 	// Validation may have taken a while: the switch is read again right
 	// before the remedy (or rollback) runs.
 	if e.kill.Load() {
-		e.log.Warn("heals: treatment refused", "reason", admission.KillSwitch)
-		return rejected(env, step, admission.KillSwitch)
+		return e.refuse(env, step, admission.KillSwitch, "")
 	}
 	// So may the session have ended.
 	if ctx.Err() != nil {
-		e.log.Warn("heals: treatment refused: its session ended", "reason", admission.Replay)
-		return rejected(env, step, admission.Replay)
+		return e.refuse(env, step, admission.Replay, "its session ended")
 	}
 	res := e.run(ctx, step, params)
 	// Ids and names in the step are the healer's: logged quoted and bounded.
 	e.log.Info("heals: treatment step", "treatment", link.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
 		"action", step.GetAction(), "remedy", link.LogString(step.GetRemedy()), "outcome", res.GetOutcome())
 	return res
+}
+
+// refuse answers a step REJECTED. The log line is sampled: the first refusal
+// and every 100th, with the count. Called with e.mu held.
+func (e *executor) refuse(env *healsv1.SignedEnvelope, step *healsv1.TreatmentStep, reason admission.Reason, why string) *healsv1.TreatmentResult {
+	e.refusals++
+	if n := e.refusals; n == 1 || n%100 == 0 {
+		e.log.Warn("heals: treatment refused", "reason", reason, "why", why, "refused", n)
+	}
+	return rejected(env, step, reason)
+}
+
+// undelivered rolls back, locally, an applied step whose result never
+// reached the healer (its session ended first): the healer can't roll it
+// back without the undo_ref, so it marks the step unknown and freezes the
+// patient. The rollback runs like one from the healer, one step at a time
+// and within the deadline, and uses up the undo; with the kill switch on
+// nothing runs. A remedy that overran (FAILED, with an undo_ref) is rolled
+// back too if it completes.
+func (e *executor) undelivered(res *healsv1.TreatmentResult) {
+	if o := res.GetOutcome(); o != healsv1.Outcome_OUTCOME_APPLIED && o != healsv1.Outcome_OUTCOME_FAILED {
+		return
+	}
+	ref := res.GetUndoRef()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, ok := e.late[ref]; ok {
+		e.late[ref] = true
+		e.log.Warn("heals: undelivered step overran; rolled back if it completes", "undo_ref", link.LogString(ref))
+		return
+	}
+	if _, ok := e.undo[ref]; !ok && res.GetOutcome() == healsv1.Outcome_OUTCOME_FAILED {
+		return // failed outright, or a rollback: nothing to undo
+	}
+	e.rollBackLocally(ref)
+}
+
+// rollBackLocally runs the rollback of the undo kept under ref. Called with
+// e.mu held.
+func (e *executor) rollBackLocally(ref string) {
+	u, ok := e.undo[ref]
+	r := e.remedies[u.remedy]
+	switch {
+	case !ok || r.Rollback == nil:
+		e.log.Warn("heals: undelivered step can't be rolled back here", "undo_ref", link.LogString(ref))
+		return
+	case e.kill.Load():
+		e.log.Warn("heals: undelivered step not rolled back: the kill switch is on", "undo_ref", link.LogString(ref))
+		return
+	}
+	delete(e.undo, ref)
+	ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
+	defer cancel()
+	if err := safe(ctx, func(ctx context.Context) error { return r.Rollback(ctx, u.undo) }); err != nil {
+		e.log.Warn("heals: undelivered step: local rollback failed", "undo_ref", link.LogString(ref), "remedy", link.LogString(u.remedy), "err", short(err))
+		return
+	}
+	e.log.Warn("heals: undelivered step rolled back locally", "undo_ref", link.LogString(ref), "remedy", link.LogString(u.remedy))
 }
 
 func (e *executor) validate(s *healsv1.TreatmentStep, params map[string]any) error {
@@ -163,7 +237,9 @@ func (e *executor) validate(s *healsv1.TreatmentStep, params map[string]any) err
 func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map[string]any) *healsv1.TreatmentResult {
 	r := e.remedies[s.GetRemedy()]
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, e.timeout)
+	// A remedy that has started runs to its end or its deadline, even if its
+	// session ends meanwhile: its result is then undelivered, and rolled back.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.timeout)
 	defer cancel()
 	res := &healsv1.TreatmentResult{TreatmentId: s.GetTreatmentId(), StepIndex: s.GetStepIndex()}
 
@@ -215,6 +291,7 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 		lmu.Unlock()
 		switch {
 		case late:
+			e.late[ref] = false
 			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_FAILED, ref
 			res.Detail = "overran deadline; if it still completes, undo_ref " + ref + " rolls it back"
 		case err != nil:
@@ -233,8 +310,14 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 func (e *executor) keepLate(ref, remedy string, undo any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	undelivered := e.late[ref]
+	delete(e.late, ref)
 	e.keepUndo(ref, remedy, undo)
-	e.log.Warn("remedy completed after its deadline; its undo is kept", "remedy", link.LogString(remedy), "undo_ref", ref)
+	if undelivered {
+		e.rollBackLocally(ref)
+		return
+	}
+	e.log.Warn("remedy completed after its deadline; its undo is kept", "remedy", link.LogString(remedy), "undo_ref", link.LogString(ref))
 }
 
 // keepUndo stores an undo under ref, first forgetting the oldest entries
@@ -293,18 +376,23 @@ func (e *executor) prune(now time.Time) {
 			delete(e.nonces, n)
 		}
 	}
-	kept := e.recent[:0]
-	for _, t := range e.recent {
-		if now.Sub(t) < time.Minute {
-			kept = append(kept, t)
-		}
-	}
-	e.recent = kept
+	e.recent = lastMinute(e.recent, now)
+	e.badSigs = lastMinute(e.badSigs, now)
 	for r, u := range e.undo {
 		if now.Sub(u.at) >= undoTTL {
 			delete(e.undo, r)
 		}
 	}
+}
+
+func lastMinute(ts []time.Time, now time.Time) []time.Time {
+	kept := ts[:0]
+	for _, t := range ts {
+		if now.Sub(t) < time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	return kept
 }
 
 func newRef() string {
@@ -313,6 +401,8 @@ func newRef() string {
 	return hex.EncodeToString(b)
 }
 
+// short is an error's text for a result: fmt renders it, so an Error
+// method that panics gives a marked text instead of taking the service down.
 func short(err error) string {
-	return cut(err.Error(), 200)
+	return cut(fmt.Sprint(err), 200)
 }

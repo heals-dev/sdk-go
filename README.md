@@ -49,8 +49,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   `heals.New` refuses any other address. Connecting (TCP and TLS) and the
   healer's Welcome each have a 10 s deadline, as does each send to the healer
   (a healer that stops reading ends the session, and the probe reconnects
-  with backoff), and a message from the healer may be at most 4 MiB. Strings
-  from the healer are logged quoted and cut to 200 bytes.
+  with backoff), and a message from the healer may be at most 64 KiB (a
+  treatment step needs a few KiB), which bounds what decoding one can
+  allocate. Strings from the healer are logged quoted and cut to 200 bytes.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their
   hex, so a step signed for one connection never runs on another, whoever
@@ -58,7 +59,13 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect. A batch carries at most
   1 MiB; a signal over 64 KiB encoded is dropped and counted when it is
-  reported, so it is never buffered.
+  reported, so it is never buffered. A batch is sent at most 5 times: one the
+  healer never acknowledges is then given up and counted as dropped, so it
+  can't hold up the link. One flush sends at most the signals buffered when
+  it started, and treatment results go out first, so a flood of signals
+  can't hold back results or heartbeats.
+- **Signal data** is JSON-like and nests at most 16 levels (`MaxDataDepth`;
+  the data object is level 1); deeper data is an error from `Signal`.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384), this
   patient, not expired (expired more than 30 s ago, issued more than 30 s in
@@ -79,9 +86,26 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   kept, each for at most 24 hours; past either bound the oldest is forgotten,
   and a rollback of a forgotten reference is refused (`invalid_params`). Steps run one at a time; at most 4
   are in flight, and a step past that is refused (`rate_limited`) at once,
-  without running and without a goroutine of its own.
-- **Text is made valid UTF-8** before it goes out (bad bytes become U+FFFD),
-  and cut on a character boundary, so one bad string can't stop the link.
+  without running and without a goroutine of its own. A step holds its place
+  until its result is sent, so results waiting to go out are bounded too.
+  Refusals are logged sampled (the first and every 100th, with the count),
+  and after 10 bad signatures in a minute a step is refused (`rate_limited`)
+  without its signature being checked, until the minute has passed.
+- **A result whose session ended is not lost silently.** The healer takes a
+  step's result only on the session it issued the step on, so a result that
+  could not go out before that session ended (the link dropped while the
+  remedy ran) is never sent on a later one. The probe logs it (treatment,
+  step, outcome and undo ref) and rolls an applied step back here, like a
+  rollback from the healer (within the deadline, the undo used up; nothing
+  runs with the kill switch on); a remedy that overran is rolled back if it
+  still completes. A remedy that started is not cut short by its session
+  ending. The healer marks such a step unknown and freezes the patient
+  until a human looks. A result whose send failed may have reached the
+  healer: it is logged, not rolled back.
+- **Text is made valid UTF-8** before it goes out (bad bytes and NUL become
+  U+FFFD, in signal data too), and cut on a character boundary, so one bad
+  string can't stop the link. An error whose text can't be rendered is
+  still reported as a failure.
 - **Params arrive as JSON:** string keys, strings, booleans, numbers as `float64`.
 
 Without `HealerKeys` the probe reports signals but runs nothing.
