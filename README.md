@@ -49,7 +49,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   `heals.New` refuses any other address. Connecting (TCP and TLS) and the
   healer's Welcome each have a 10 s deadline, as does each send to the healer
   (a healer that stops reading ends the session, and the probe reconnects
-  with backoff), and a message from the healer may be at most 64 KiB (a
+  with backoff); a session with nothing from the healer for three heartbeat
+  intervals (it answers every heartbeat) ends the same way, so a healer or
+  path gone silent is noticed before unacknowledged signals are given up; and a message from the healer may be at most 64 KiB (a
   treatment step needs a few KiB), which bounds what decoding one can
   allocate. Strings from the healer are logged quoted and cut to 200 bytes.
 - **The session is this connection's.** Each Hello carries 16 fresh random

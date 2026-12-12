@@ -67,7 +67,9 @@ const ProtocolVersion = "1.3"
 // Welcome each have a deadline; one send to the healer must complete within
 // SendTimeout (a healer that stops reading, or withholds flow-control window,
 // ends the session like a lost connection, and the link reconnects with
-// backoff); a signal over MaxSignalBytes once encoded is dropped and counted
+// backoff); a session with nothing from the healer for IdleHeartbeats
+// heartbeat intervals ends the same way (the healer answers each heartbeat);
+// a signal over MaxSignalBytes once encoded is dropped and counted
 // when it is enqueued; a batch carries at most MaxBatchBytes, and is sent at
 // most MaxBatchSends times; a message from the healer may be at most
 // MaxRecvBytes. A treatment step needs a few KiB (the healer caps params at
@@ -82,6 +84,12 @@ const (
 	MaxBatchSends  = 5
 	MaxRecvBytes   = 64 << 10
 )
+
+// IdleHeartbeats is how many heartbeat intervals a session may go without
+// any message from the healer, which answers every heartbeat: past it the
+// healer, or the path to it, is gone, and the session ends (and the link
+// reconnects) instead of reporting ready while signals pile up unacknowledged.
+const IdleHeartbeats = 3
 
 // maxRefusalsQueued is how many busy refusals may wait to be sent; past it
 // one is dropped and counted (the healer times the step out).
@@ -375,6 +383,8 @@ func (l *Link) session(ctx context.Context) error {
 	hb := time.Duration(max(w.GetHeartbeatSeconds(), 1)) * time.Second
 
 	recvErr := make(chan error, 1)
+	var heard atomic.Int64 // when the last message from the healer came
+	heard.Store(time.Now().UnixNano())
 	// Treatment results go out through the main loop: a gRPC stream must not
 	// be written from two goroutines. Whatever is still queued when the
 	// session ends was never sent.
@@ -391,6 +401,7 @@ func (l *Link) session(ctx context.Context) error {
 				recvErr <- err
 				return
 			}
+			heard.Store(time.Now().UnixNano())
 			if a := m.GetBatchAck(); a != nil {
 				l.ack(a)
 			}
@@ -418,6 +429,9 @@ func (l *Link) session(ctx context.Context) error {
 			return err
 		case <-results.ready:
 		case <-beat.C:
+			if quiet := time.Since(time.Unix(0, heard.Load())); quiet > IdleHeartbeats*hb {
+				return fmt.Errorf("nothing from the healer for %s", quiet.Round(time.Second))
+			}
 			msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{At: timestamppb.Now()}}}
 			if err := out.Send(msg); err != nil {
 				return err
