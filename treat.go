@@ -26,10 +26,12 @@ const (
 	undoTTL = 24 * time.Hour
 )
 
-// maxBadSignatures is how many steps with a bad signature are verified in a
-// minute. Past it a step is refused (rate_limited) before its signature is
-// checked, until the minute has passed: a peer without the signing key
-// can't keep the service busy verifying.
+// maxBadSignatures is how many steps with a bad signature, or with a good
+// one but refused as expired, replayed or for another patient, are verified
+// in a minute. Past it a step is refused (rate_limited) before its signature
+// is checked, until the minute has passed: a peer without the signing key,
+// even one that holds a step the key signed earlier, can't keep the service
+// busy verifying.
 const maxBadSignatures = 10
 
 // executor admits and runs treatment steps, one at a time.
@@ -53,7 +55,7 @@ type executor struct {
 	// refused, so a restart (an empty store) can't readmit a step that ran.
 	started time.Time
 	recent  []time.Time
-	badSigs []time.Time // bad signatures in the last minute
+	badSigs []time.Time // bad signatures (see wasted) in the last minute
 	// refusals counts refused steps: the first and every 100th is logged, so
 	// a peer can't flood the service log with them.
 	refusals uint64
@@ -130,7 +132,7 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	if step != nil && admission.SpendsNonce(reason) {
 		e.nonces[hex.EncodeToString(step.GetNonce())] = step.GetExpiresAt().AsTime().Add(admission.Skew)
 	}
-	if reason == admission.BadSignature {
+	if wasted(reason) {
 		e.badSigs = append(e.badSigs, now)
 	}
 	if reason != "" {
@@ -151,6 +153,18 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	e.log.Info("heals: treatment step", "treatment", link.LogString(step.GetTreatmentId()), "step", step.GetStepIndex(),
 		"action", step.GetAction(), "remedy", link.LogString(step.GetRemedy()), "outcome", res.GetOutcome())
 	return res
+}
+
+// wasted reports a refusal a peer without the signing key can cause at will:
+// a bad signature, or a step the key signed once, sent again (expired, a
+// replay, or for another patient). Each costs a signature check, so they
+// count together towards maxBadSignatures.
+func wasted(r admission.Reason) bool {
+	switch r {
+	case admission.BadSignature, admission.Expired, admission.Replay, admission.PatientMismatch:
+		return true
+	}
+	return false
 }
 
 // refuse answers a step REJECTED. The log line is sampled: the first refusal

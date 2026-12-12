@@ -89,8 +89,10 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   without running and without a goroutine of its own. A step holds its place
   until its result is sent, so results waiting to go out are bounded too.
   Refusals are logged sampled (the first and every 100th, with the count),
-  and after 10 bad signatures in a minute a step is refused (`rate_limited`)
-  without its signature being checked, until the minute has passed.
+  and after 10 bad signatures in a minute (a signed step sent again, expired,
+  replayed or for another patient, counts too) a step is refused
+  (`rate_limited`) without its signature being checked, until the minute has
+  passed.
 - **A result whose session ended is not lost silently.** The healer takes a
   step's result only on the session it issued the step on, so a result that
   could not go out before that session ended (the link dropped while the
