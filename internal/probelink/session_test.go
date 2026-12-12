@@ -11,6 +11,7 @@ import (
 
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -262,5 +263,46 @@ func TestAMessageOverTheReceiveLimitEndsTheSession(t *testing.T) {
 	case <-h.hellos:
 	case <-time.After(10 * time.Second):
 		t.Fatal("an oversized message didn't end the session")
+	}
+}
+
+// headerHealer answers Hello with headers over MaxHeaderListBytes, then a
+// proper Welcome.
+type headerHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	hellos chan *healsv1.Hello
+}
+
+func (h *headerHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	msg, err := stream.Recv()
+	if err != nil {
+		return nil
+	}
+	h.hellos <- msg.GetHello()
+	if err := stream.SendHeader(metadata.Pairs("x-pad", strings.Repeat("x", 4*MaxHeaderListBytes))); err != nil {
+		return err
+	}
+	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "pad"), MaxBatchSize: 10, HeartbeatSeconds: 60}
+	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
+	<-stream.Context().Done()
+	return nil
+}
+
+// Headers from the healer over MaxHeaderListBytes end the session, as a
+// message over MaxRecvBytes does: gRPC's own default would take 16 MiB.
+func TestHeadersOverTheLimitEndTheSession(t *testing.T) {
+	h := &headerHealer{hellos: make(chan *healsv1.Hello, 8)}
+	addr := serveHealer(t, h)
+	cfg := testConfig(addr)
+	cfg.MinBackoff = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go New(cfg).Run(ctx)
+
+	<-h.hellos
+	select {
+	case <-h.hellos:
+	case <-time.After(15 * time.Second):
+		t.Fatal("oversized headers didn't end the session")
 	}
 }

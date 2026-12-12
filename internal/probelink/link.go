@@ -85,14 +85,16 @@ const ProtocolVersion = "1.3"
 // MaxRecvBytes. A treatment step needs a few KiB (the healer caps params at
 // 4 KiB of JSON), and the limit bounds what one message from a healer
 // without the signing key can make the service allocate when it is decoded.
+// Its headers and trailers together may be at most MaxHeaderListBytes.
 const (
-	ConnectTimeout = 10 * time.Second
-	WelcomeTimeout = 10 * time.Second
-	SendTimeout    = 10 * time.Second
-	MaxSignalBytes = 64 << 10
-	MaxBatchBytes  = 1 << 20
-	MaxBatchSends  = 5
-	MaxRecvBytes   = 64 << 10
+	ConnectTimeout     = 10 * time.Second
+	WelcomeTimeout     = 10 * time.Second
+	SendTimeout        = 10 * time.Second
+	MaxSignalBytes     = 64 << 10
+	MaxBatchBytes      = 1 << 20
+	MaxBatchSends      = 5
+	MaxRecvBytes       = 64 << 10
+	MaxHeaderListBytes = 64 << 10
 )
 
 // IdleHeartbeats is how many heartbeat intervals a session may go without
@@ -556,7 +558,13 @@ func (l *Link) session(ctx context.Context) (err error) {
 	conn, err := grpc.NewClient(addr,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithConnectParams(grpc.ConnectParams{Backoff: backoff.DefaultConfig, MinConnectTimeout: ConnectTimeout}),
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxRecvBytes)))
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxRecvBytes)),
+		// The healer's headers and trailers are bounded too (gRPC's default
+		// is 16 MiB), as in the other heals SDKs.
+		grpc.WithMaxHeaderListSize(MaxHeaderListBytes),
+		// No service config from DNS (TXT records): whoever answers DNS
+		// can't change the link's timeouts, limits or retries.
+		grpc.WithDisableServiceConfig())
 	if err != nil {
 		return err
 	}

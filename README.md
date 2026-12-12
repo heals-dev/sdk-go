@@ -68,7 +68,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   (the healer sets the interval in its Welcome, taken within 1 to 60 s, so
   it can't turn this check off); and a message from the healer may be at most 64 KiB (a
   treatment step needs a few KiB), which bounds what decoding one can
-  allocate. More than 1000 messages from the healer within a minute
+  allocate, and its headers and trailers at most 64 KiB together. The link
+  takes no service config from DNS (TXT records), so whoever answers DNS
+  can't change its timeouts, limits or retries. More than 1000 messages from the healer within a minute
   (counted across sessions, so ending one and reconnecting doesn't start
   the minute over) end the session, and the probe waits the
   maximum backoff before it reconnects; a step refused before its signature
