@@ -73,3 +73,14 @@ func TestASilentHealerEndsTheSession(t *testing.T) {
 	default:
 	}
 }
+
+// The healer's heartbeat interval is bounded: a huge one can't turn off the
+// silence check, nor the heartbeats that keep sends (and their timeout)
+// going.
+func TestTheHeartbeatIntervalIsBounded(t *testing.T) {
+	for secs, want := range map[uint32]time.Duration{0: time.Second, 1: time.Second, 30: 30 * time.Second, 60: MaxHeartbeat, 61: MaxHeartbeat, 1<<32 - 1: MaxHeartbeat} {
+		if got := heartbeat(&healsv1.Welcome{HeartbeatSeconds: secs}); got != want {
+			t.Errorf("heartbeat_seconds %d: %s, want %s", secs, got, want)
+		}
+	}
+}

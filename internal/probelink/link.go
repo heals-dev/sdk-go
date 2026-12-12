@@ -98,6 +98,17 @@ const (
 // reconnects) instead of reporting ready while signals pile up unacknowledged.
 const IdleHeartbeats = 3
 
+// MaxHeartbeat bounds the heartbeat interval a healer's Welcome sets: it
+// also sets how long a silent healer keeps the session (IdleHeartbeats of
+// them), and how long the probe may send nothing, so the peer that limit
+// polices can't turn it off with a huge interval.
+const MaxHeartbeat = 60 * time.Second
+
+// heartbeat is the interval a Welcome asks for, within 1 s and MaxHeartbeat.
+func heartbeat(w *healsv1.Welcome) time.Duration {
+	return min(time.Duration(max(w.GetHeartbeatSeconds(), 1))*time.Second, MaxHeartbeat)
+}
+
 // maxRefusalsQueued is how many busy refusals may wait to be sent; past it
 // one is dropped and counted (the healer times the step out).
 const maxRefusalsQueued = 8
@@ -548,7 +559,7 @@ func (l *Link) session(ctx context.Context) error {
 	if maxBatch <= 0 {
 		maxBatch = 500
 	}
-	hb := time.Duration(max(w.GetHeartbeatSeconds(), 1)) * time.Second
+	hb := heartbeat(w)
 
 	conf := &unconfirmed{}
 	l.unconfirmed = conf

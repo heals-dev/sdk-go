@@ -63,7 +63,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   (a healer that stops reading ends the session, and the probe reconnects
   with backoff); a session with nothing from the healer for three heartbeat
   intervals (it answers every heartbeat) ends the same way, so a healer or
-  path gone silent is noticed before unacknowledged signals are given up; and a message from the healer may be at most 64 KiB (a
+  path gone silent is noticed before unacknowledged signals are given up
+  (the healer sets the interval in its Welcome, taken within 1 to 60 s, so
+  it can't turn this check off); and a message from the healer may be at most 64 KiB (a
   treatment step needs a few KiB), which bounds what decoding one can
   allocate. More than 1000 messages from the healer within a minute
   end the session, and the probe waits the
