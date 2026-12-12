@@ -129,13 +129,6 @@ const MaxTreatments = 4
 // signing key) can't keep the service busy reading and refusing.
 const MaxHealerMessagesPerMinute = 1000
 
-// StableSession is how long a session must stay up after its Welcome for
-// the reconnect backoff to start over at MinBackoff. A healer that ends each
-// session soon after Welcome (it can't take a batch, it is overloaded) so
-// gets a probe that backs off to MaxBackoff, not one that reconnects, and
-// sends its pending batches, twice a second.
-const StableSession = 10 * time.Second
-
 // MaxSessionAge bounds how long one session lasts: the healer's certificate
 // (its chain, expiry and, with ClientTLSWithCRL, the CRL) is checked only
 // when a connection is made, so a session ends after at most this long (less
@@ -231,7 +224,8 @@ type Link struct {
 
 	// welcomed is when a session got its Welcome (zero if it didn't); only
 	// Run's goroutine reads or writes it. stableAfter is how long a session
-	// must have lasted from then to start the backoff over (StableSession).
+	// must have lasted from then to start the backoff over: MaxBackoff (see
+	// Run); a field so tests can change it.
 	welcomed    time.Time
 	stableAfter time.Duration
 	// maxAge is MaxSessionAge, and ageGrace how long past it a session with
@@ -399,7 +393,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, perPrint: map[string]int{}, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: StableSession, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, perPrint: map[string]int{}, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: cfg.MaxBackoff, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
 }
 
 // Enqueue buffers a signal; when the buffer is full one is dropped (see
@@ -486,10 +480,13 @@ func (l *Link) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		// A session that stayed up StableSession after its Welcome starts the
+		// A session that stayed up MaxBackoff after its Welcome starts the
 		// backoff over, so a link that was healthy reconnects at once, however
-		// many times it has reconnected before; one ended soon after Welcome
-		// backs off further.
+		// many times it has reconnected before; one ended sooner backs off
+		// further. So a healer that ends each session after Welcome (it can't
+		// take a batch, it is overloaded, or it would reset the backoff) gets
+		// a reconnect, with its handshake and resends, at most about once per
+		// MaxBackoff, never more often than at the longest backoff.
 		// So does one that ended at its maximum age: it was healthy.
 		if errors.Is(err, errSessionAged) || !l.welcomed.IsZero() && time.Since(l.welcomed) >= l.stableAfter {
 			backoff = l.cfg.MinBackoff

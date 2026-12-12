@@ -93,9 +93,12 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   can't hold up the link. Every send counts: after a reconnect only the
   oldest pending batch goes at once, and the ones behind it follow once the
   healer has acknowledged it, so they are not sent, or given up, with one
-  the healer can't take. The reconnect backoff starts over only after a
-  session stayed up 10 s: a healer that ends each session
-  soon after its Welcome gets a probe that backs off to the maximum. One flush sends at most the signals buffered when
+  the healer can't take. The reconnect backoff (0.5 s doubling to `MaxBackoff`,
+  30 s by default, with up to a quarter of jitter) starts over only after a
+  session stayed up `MaxBackoff` from its Welcome (or ended at its maximum
+  age): a healer that ends each session sooner gets a probe that backs off
+  to the maximum, so it reconnects no more often than once per
+  `MaxBackoff`. The Python and Rust SDKs use the same rule. One flush sends at most the signals buffered when
   it started, and treatment results go out first, so a flood of signals
   can't hold back results or heartbeats.
 - **Signal data** is JSON-like and nests at most 16 levels (`MaxDataDepth`;

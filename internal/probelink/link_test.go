@@ -294,7 +294,7 @@ func TestSessionsEndedAfterWelcomeBackOff(t *testing.T) {
 	}
 }
 
-// A session that stayed up StableSession after its Welcome starts the
+// A session that stayed up MaxBackoff after its Welcome starts the
 // backoff over: a link cut after a healthy run reconnects at the minimum,
 // not at the maximum it doubled to.
 func TestBackoffStartsOverAfterAStableSession(t *testing.T) {
@@ -311,5 +311,17 @@ func TestBackoffStartsOverAfterAStableSession(t *testing.T) {
 			t.Fatalf("%d sessions in 5 s: the backoff kept doubling after stable sessions", h.sessions.Load())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A session must stay up MaxBackoff to start the backoff over: a healer
+// that ends each session sooner gets reconnects no more often than at the
+// longest backoff.
+func TestASessionIsStableAfterTheLongestBackoff(t *testing.T) {
+	if l := New(Config{Addr: "x", Patient: "p"}); l.stableAfter != 30*time.Second {
+		t.Errorf("default: stable after %s, want MaxBackoff (30 s)", l.stableAfter)
+	}
+	if l := New(Config{Addr: "x", Patient: "p", MaxBackoff: 2 * time.Minute}); l.stableAfter != 2*time.Minute {
+		t.Errorf("stable after %s, want MaxBackoff (2 min)", l.stableAfter)
 	}
 }
