@@ -105,6 +105,9 @@ func TestHelloWelcomeBatchesAndHeartbeats(t *testing.T) {
 	defer cancel()
 
 	l := New(testConfig(addr))
+	for _, id := range []string{"a", "b", "c"} {
+		l.Enqueue(sig(id))
+	}
 	go l.Run(ctx)
 
 	h := next(t, f, isHello).GetHello()
@@ -116,10 +119,9 @@ func TestHelloWelcomeBatchesAndHeartbeats(t *testing.T) {
 		t.Errorf("session: %q", l.Stats().Session)
 	}
 
-	// Three signals with a healer max batch of 2: two batches, in order.
-	for _, id := range []string{"a", "b", "c"} {
-		l.Enqueue(sig(id))
-	}
+	// Three signals, buffered before the link connects, with a healer max
+	// batch of 2: the first flush sends them as two batches, in order.
+	// (Enqueued while the link runs, a flush tick could fall between them.)
 	b1 := next(t, f, isBatch).GetSignals().GetSignals()
 	b2 := next(t, f, isBatch).GetSignals().GetSignals()
 	if len(b1) != 2 || b1[0].GetId() != "a" || b1[1].GetId() != "b" || len(b2) != 1 || b2[0].GetId() != "c" {
