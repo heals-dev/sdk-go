@@ -152,7 +152,7 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   runs with the kill switch on); a remedy that overran is rolled back if it
   still completes, unless another step was applied after it started (its
   undo is then kept and logged instead). The steps a session ends with are rolled back together,
-  newest first, so each undo restores the state its apply found. A step after which another was applied (a step of the next session that ran first) is not rolled back, only logged: its undo would revert that later step too. A remedy that started is not cut short by its session
+  newest first, so each undo restores the state its apply found. A step after which another was applied (a step of the next session that ran first), or another started that overran and may still complete, is not rolled back, only logged: its undo would revert that later step too. Nor is one older than a step handed on with it that wasn't rolled back (forward-only, or its rollback failed). A remedy that started is not cut short by its session
   ending. The healer marks such a step unknown and freezes the patient
   until a human looks. A result whose send failed may have reached the
   healer: it is logged, not rolled back. So is a result sent on a session

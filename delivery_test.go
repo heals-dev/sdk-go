@@ -579,3 +579,73 @@ func TestALateStepThatLandedFirstIsNotRolledBackOverALaterApply(t *testing.T) {
 		t.Fatal("the late step's undo ran over the later step")
 	}
 }
+
+// An undelivered step is not rolled back while a step that started after it
+// overran and may still complete: that one runs on the state this one left,
+// and is rolled back first, as it lands.
+func TestAnUndeliveredStepIsNotRolledBackUnderALaterLateApply(t *testing.T) {
+	key := newKey(t)
+	release := make(chan struct{})
+	e, state, set := lateSetter(t, key, release)
+	x := set("s", 2)
+	if x.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("x: %v", x)
+	}
+	a := set("s", 1)
+	if a.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || a.GetUndoRef() == "" {
+		t.Fatalf("overrun: %v", a)
+	}
+	e.undelivered(x, a)
+	e.mu.Lock()
+	_, kept := e.undo[x.GetUndoRef()]
+	e.mu.Unlock()
+	if !kept {
+		t.Fatal("rolled back while a later apply still ran")
+	}
+	close(release)
+	landed(t, e)
+	if state() != 2 {
+		t.Fatalf("state %v, want 2: the late step rolled back to what x left", state())
+	}
+}
+
+// Once a newer step handed on with it can't be rolled back (forward-only
+// here), an older one is not rolled back under its effect.
+func TestAnUndeliveredStepIsNotRolledBackUnderOneThatStays(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := 0.0
+	apply := func(_ context.Context, p map[string]any) (any, error) {
+		was := state
+		state = p["to"].(float64)
+		return was, nil
+	}
+	remedies := map[string]Remedy{
+		"set": {Name: "set", Description: "x", Apply: apply,
+			Rollback: func(_ context.Context, undo any) error { state = undo.(float64); return nil }},
+		"force": {Name: "force", Description: "x", Apply: apply},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: time.Second, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	run := func(remedy string, to float64) *healsv1.TreatmentResult {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			s.Remedy = remedy
+			s.Params, _ = structpb.NewStruct(map[string]any{"to": to})
+		}).GetTreatment().GetEnvelope()
+		r := e.handle(context.Background(), "checkout", "s", env)
+		if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+			t.Fatalf("%s %v: %v", remedy, to, r)
+		}
+		return r
+	}
+	x, b := run("set", 1), run("force", 2)
+	e.undelivered(x, b)
+	if state != 2 {
+		t.Fatalf("state %v: the forward-only step's effect was undone", state)
+	}
+	if _, kept := e.undo[x.GetUndoRef()]; !kept {
+		t.Fatal("the older step's undo was used up")
+	}
+}

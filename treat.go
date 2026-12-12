@@ -231,8 +231,11 @@ func (e *executor) refuse(env *healsv1.SignedEnvelope, step *healsv1.TreatmentSt
 // back too if it completes. Several results are rolled back together, under
 // one hold of the lock, newest apply first: each undo restores the state
 // its apply found, so the oldest must be undone last. One with a newer apply
-// outside the batch (a step of a later session that ran first) is not
-// rolled back, only logged: its undo would revert that apply too.
+// outside the batch (a step of a later session that ran first), or one that
+// started after it and overran (it may still complete), is not rolled back,
+// only logged: its undo would revert that apply too. Nor is one older than a
+// step of the batch that wasn't rolled back (forward-only, or its rollback
+// failed): that step's effect stays.
 func (e *executor) undelivered(results ...*healsv1.TreatmentResult) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -256,41 +259,61 @@ func (e *executor) undelivered(results ...*healsv1.TreatmentResult) {
 	// Newest first; a ref no longer kept (it can't be rolled back) sorts
 	// last, and rollBackLocally logs it.
 	sort.SliceStable(refs, func(i, j int) bool { return e.undo[refs[i]].seq > e.undo[refs[j]].seq })
+	stays := false // a newer step of the batch was not rolled back
 	for i, ref := range refs {
+		switch u, ok := e.undo[ref]; {
+		case stays:
+			e.log.Warn("heals: undelivered step not rolled back: a newer one stays applied", "undo_ref", link.LogString(ref))
 		// An apply that isn't the newest, but for the newer ones in this
 		// batch, is left alone: another apply ran after it (a step of a later
 		// session that got the lock first), and its undo would bring back the
 		// state from before it under that apply. Every apply counts, by its
 		// seq, whether or not its undo is still kept.
-		if u, ok := e.undo[ref]; ok && e.undoSeq-u.seq > uint64(i) {
+		case ok && e.undoSeq-u.seq > uint64(i):
 			e.log.Warn("heals: undelivered step not rolled back: a later step was applied after it", "undo_ref", link.LogString(ref))
-			continue
+			stays = true
+		case ok && e.lateSince(u.seq):
+			e.log.Warn("heals: undelivered step not rolled back: a later step that overran may still complete", "undo_ref", link.LogString(ref))
+			stays = true
+		default:
+			stays = !e.rollBackLocally(ref)
 		}
-		e.rollBackLocally(ref)
 	}
 }
 
-// rollBackLocally runs the rollback of the undo kept under ref. Called with
-// e.mu held.
-func (e *executor) rollBackLocally(ref string) {
+// lateSince says whether an apply that started once seq was kept overran
+// and may still complete. Called with e.mu held.
+func (e *executor) lateSince(seq uint64) bool {
+	for _, l := range e.late {
+		if l.start >= seq {
+			return true
+		}
+	}
+	return false
+}
+
+// rollBackLocally runs the rollback of the undo kept under ref, and says
+// whether it rolled the step back. Called with e.mu held.
+func (e *executor) rollBackLocally(ref string) bool {
 	u, ok := e.undo[ref]
 	r := e.remedies[u.remedy]
 	switch {
 	case !ok || r.Rollback == nil:
 		e.log.Warn("heals: undelivered step can't be rolled back here", "undo_ref", link.LogString(ref))
-		return
+		return false
 	case e.kill.Load():
 		e.log.Warn("heals: undelivered step not rolled back: the kill switch is on", "undo_ref", link.LogString(ref))
-		return
+		return false
 	}
 	delete(e.undo, ref)
 	ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
 	defer cancel()
 	if err := safe(ctx, func(ctx context.Context) error { return r.Rollback(ctx, u.undo) }); err != nil {
 		e.log.Warn("heals: undelivered step: local rollback failed", "undo_ref", link.LogString(ref), "remedy", link.LogString(u.remedy), "err", short(err))
-		return
+		return false
 	}
 	e.log.Warn("heals: undelivered step rolled back locally", "undo_ref", link.LogString(ref), "remedy", link.LogString(u.remedy))
+	return true
 }
 
 func (e *executor) validate(s *healsv1.TreatmentStep, params map[string]any) error {
