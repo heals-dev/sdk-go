@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,5 +241,48 @@ func TestDefaults(t *testing.T) {
 	l := New(Config{Addr: "x", Patient: "p"})
 	if l.cfg.MaxBuffer != 1000 || l.cfg.FlushEvery != 500*time.Millisecond || l.cfg.MinBackoff != 500*time.Millisecond || l.cfg.MaxBackoff != 30*time.Second || l.cfg.Log == nil {
 		t.Errorf("defaults: %+v", l.cfg)
+	}
+}
+
+// flakyHealer welcomes every probe and hangs up at once, counting sessions.
+type flakyHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	sessions atomic.Int32
+}
+
+func (h *flakyHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	msg, err := stream.Recv()
+	if err != nil {
+		return nil
+	}
+	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-flaky"), HeartbeatSeconds: 60}
+	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
+	h.sessions.Add(1)
+	return nil
+}
+
+// A session that got its Welcome starts the backoff over: a link that keeps
+// being cut after a healthy start reconnects at the minimum backoff, not at
+// the maximum it doubled to.
+func TestBackoffStartsOverAfterAWelcome(t *testing.T) {
+	h := &flakyHealer{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	healsv1.RegisterProbeLinkServer(srv, h)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	cfg := testConfig(lis.Addr().String())
+	cfg.MinBackoff, cfg.MaxBackoff = 20*time.Millisecond, 5*time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go New(cfg).Run(ctx)
+	time.Sleep(2 * time.Second)
+	// Doubling from 20 ms without a reset allows about 7 sessions in 2 s.
+	if n := h.sessions.Load(); n < 15 {
+		t.Fatalf("%d sessions in 2 s: the backoff kept doubling after healthy sessions", n)
 	}
 }

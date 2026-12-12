@@ -152,6 +152,10 @@ type Link struct {
 	// and were dropped instead of waiting (the healer times the step out).
 	refusedUnsent atomic.Uint64
 	refused       atomic.Uint64
+
+	// welcomed is set by a session that got its Welcome; only Run's
+	// goroutine reads or writes it.
+	welcomed bool
 }
 
 var errRefused = errors.New("refused by healer")
@@ -267,16 +271,21 @@ func (l *Link) Stats() Stats {
 func (l *Link) Run(ctx context.Context) {
 	backoff := l.cfg.MinBackoff
 	for ctx.Err() == nil {
+		l.welcomed = false
 		err := l.session(ctx)
 		l.setStatus("disconnected", "")
 		if ctx.Err() != nil {
 			return
 		}
+		// A session that got as far as Welcome starts the backoff over, so a
+		// link that was healthy reconnects at once, however many times it
+		// has reconnected before.
+		if l.welcomed {
+			backoff = l.cfg.MinBackoff
+		}
 		wait := backoff
 		if errors.Is(err, errRefused) {
 			wait = l.cfg.MaxBackoff
-		} else if err == nil {
-			backoff = l.cfg.MinBackoff
 		}
 		l.cfg.Log.Debug("healer link down", "patient", l.cfg.Patient, "err", LogError(err), "retry_in", wait)
 		select {
@@ -349,6 +358,7 @@ func (l *Link) session(ctx context.Context) error {
 		return fmt.Errorf("welcome session %q is not for this connection", session)
 	}
 	l.setStatus("ready", session)
+	l.welcomed = true
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
 	l.mu.Unlock()
