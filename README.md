@@ -53,7 +53,11 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   intervals (it answers every heartbeat) ends the same way, so a healer or
   path gone silent is noticed before unacknowledged signals are given up; and a message from the healer may be at most 64 KiB (a
   treatment step needs a few KiB), which bounds what decoding one can
-  allocate. Strings from the healer are logged quoted and cut to 200 bytes.
+  allocate. More than 1000 messages from the healer within a minute
+  (`MaxHealerMessagesPerMinute`) end the session, and the probe waits the
+  maximum backoff before it reconnects; a step refused before its signature
+  is checked has only its treatment id and step index read from its payload,
+  never its params. Strings from the healer are logged quoted and cut to 200 bytes.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their
   hex, so a step signed for one connection never runs on another, whoever

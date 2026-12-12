@@ -104,6 +104,18 @@ const maxRefusalsQueued = 8
 // healer can't make the service start unbounded work.
 const MaxTreatments = 4
 
+// MaxHealerMessagesPerMinute bounds what the healer may send on one
+// session: past it within a minute the probe ends the session and waits the
+// maximum backoff before reconnecting, as after a refusal. A healer sends a
+// heartbeat answer, an ack for each batch and its treatment steps, far fewer;
+// a flood (a compromised healer, or a holder of its TLS identity without the
+// signing key) can't keep the service busy reading and refusing.
+const MaxHealerMessagesPerMinute = 1000
+
+// errFlooded ends a session whose healer sent more than
+// MaxHealerMessagesPerMinute.
+var errFlooded = errors.New("the healer sent too many messages")
+
 // Config for one patient's link.
 type Config struct {
 	Addr         string
@@ -364,7 +376,7 @@ func (l *Link) Run(ctx context.Context) {
 			backoff = l.cfg.MinBackoff
 		}
 		wait := backoff
-		if errors.Is(err, errRefused) {
+		if errors.Is(err, errRefused) || errors.Is(err, errFlooded) {
 			wait = l.cfg.MaxBackoff
 		}
 		l.cfg.Log.Debug("healer link down", "patient", l.cfg.Patient, "err", LogError(err), "retry_in", wait)
@@ -477,13 +489,23 @@ func (l *Link) session(ctx context.Context) error {
 		}
 	}()
 	go func() {
+		window, inWindow := time.Now(), 0
 		for {
 			m, err := stream.Recv()
 			if err != nil {
 				recvErr <- err
 				return
 			}
-			heard.Store(time.Now().UnixNano())
+			now := time.Now()
+			if now.Sub(window) >= time.Minute { // monotonic
+				window, inWindow = now, 0
+			}
+			if inWindow++; inWindow > MaxHealerMessagesPerMinute {
+				l.cfg.Log.Warn("heals: the healer sent too many messages; ending the session", "patient", l.cfg.Patient, "max_per_minute", MaxHealerMessagesPerMinute)
+				recvErr <- errFlooded
+				return
+			}
+			heard.Store(now.UnixNano())
 			if m.GetHeartbeat() != nil {
 				conf.heard.Add(1)
 			}
@@ -835,12 +857,11 @@ func (o *outbox) close() []queued {
 
 // busy answers a step refused because MaxTreatments are running. The ids
 // come from the unverified payload, as for any rejection: they only label
-// the answer.
+// the answer, and only they are read (Label).
 func busy(env *healsv1.SignedEnvelope) *healsv1.TreatmentResult {
-	step := &healsv1.TreatmentStep{}
-	_ = proto.Unmarshal(env.GetPayload(), step)
+	id, index := Label(env.GetPayload())
 	return &healsv1.TreatmentResult{
-		TreatmentId: step.GetTreatmentId(), StepIndex: step.GetStepIndex(),
+		TreatmentId: id, StepIndex: index,
 		Outcome: healsv1.Outcome_OUTCOME_REJECTED, RejectReason: healsv1.RejectReason_REJECT_REASON_RATE_LIMITED,
 	}
 }

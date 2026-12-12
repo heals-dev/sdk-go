@@ -15,7 +15,6 @@ import (
 	"github.com/heals-dev/sdk-go/internal/admission"
 	healsv1 "github.com/heals-dev/sdk-go/internal/healsv1"
 	link "github.com/heals-dev/sdk-go/internal/probelink"
-	"google.golang.org/protobuf/proto"
 )
 
 // Undo values are bounded: at most maxUndo are kept, each for at most
@@ -424,8 +423,9 @@ func safe(ctx context.Context, f func(context.Context) error) error {
 
 func rejected(env *healsv1.SignedEnvelope, step *healsv1.TreatmentStep, reason admission.Reason) *healsv1.TreatmentResult {
 	if step == nil {
-		step = &healsv1.TreatmentStep{}
-		_ = proto.Unmarshal(env.GetPayload(), step)
+		// Not verified: only its label is read, never its params.
+		id, index := link.Label(env.GetPayload())
+		step = &healsv1.TreatmentStep{TreatmentId: id, StepIndex: index}
 	}
 	return &healsv1.TreatmentResult{
 		TreatmentId: step.GetTreatmentId(), StepIndex: step.GetStepIndex(),

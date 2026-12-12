@@ -61,7 +61,7 @@ func (h *floodHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessa
 	}
 }
 
-func startFlood(t *testing.T, h *floodHealer) string {
+func startFlood(t *testing.T, h healsv1.ProbeLinkServer) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -182,7 +182,7 @@ func TestPlaintextOnlyToLoopback(t *testing.T) {
 // A healer that floods requests and never reads the answers gets refusals
 // without a goroutine each: the goroutine count stays bounded.
 func TestAFloodOfRefusalsStartsNoGoroutines(t *testing.T) {
-	const n = 5000
+	const n = MaxHealerMessagesPerMinute
 	h := &floodHealer{n: n, deaf: true, results: make(chan *healsv1.TreatmentResult, 1)}
 	addr := startFlood(t, h)
 	release := make(chan struct{})
@@ -205,5 +205,87 @@ func TestAFloodOfRefusalsStartsNoGoroutines(t *testing.T) {
 	}
 	if l.running() != MaxTreatments {
 		t.Fatalf("running %d", l.running())
+	}
+}
+
+// chattyHealer welcomes the probe and then sends n heartbeats at once; it
+// records when each session started and ended.
+type chattyHealer struct {
+	healsv1.UnimplementedProbeLinkServer
+	n      int
+	mu     sync.Mutex
+	starts []time.Time
+	ends   []time.Time
+}
+
+func (h *chattyHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
+	msg, err := stream.Recv()
+	if err != nil {
+		return nil
+	}
+	h.mu.Lock()
+	h.starts = append(h.starts, time.Now())
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.ends = append(h.ends, time.Now())
+		h.mu.Unlock()
+	}()
+	w := &healsv1.Welcome{SessionId: sessionFor(msg.GetHello(), "s-chatty"), MaxBatchSize: 10, HeartbeatSeconds: 60, ProtocolVersion: "1.2"}
+	_ = stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Welcome{Welcome: w}})
+	for range h.n {
+		if stream.Send(&healsv1.HealerMessage{Body: &healsv1.HealerMessage_Heartbeat{Heartbeat: &healsv1.Heartbeat{}}}) != nil {
+			return nil
+		}
+	}
+	for {
+		if _, err := stream.Recv(); err != nil {
+			return nil
+		}
+	}
+}
+
+func (h *chattyHealer) sessions() (starts, ends []time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]time.Time(nil), h.starts...), append([]time.Time(nil), h.ends...)
+}
+
+// A healer that sends more than MaxHealerMessagesPerMinute in a minute has
+// its session ended, and the probe waits the maximum backoff to reconnect.
+func TestAFloodOfHealerMessagesEndsTheSession(t *testing.T) {
+	h := &chattyHealer{n: MaxHealerMessagesPerMinute + 1}
+	addr := startFlood(t, h)
+	cfg := testConfig(addr)
+	cfg.MinBackoff, cfg.MaxBackoff = 10*time.Millisecond, time.Second
+	runLink(t, cfg)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		starts, ends := h.sessions()
+		if len(starts) >= 2 {
+			// The healer notes the end a little after the probe, so half the
+			// maximum stands for it (the minimum is 10 ms).
+			if gap := starts[1].Sub(ends[0]); gap < cfg.MaxBackoff/2 {
+				t.Fatalf("reconnected after %s, want about %s", gap, cfg.MaxBackoff)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sessions started %d, ended %d: the flood did not end the session", len(starts), len(ends))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Up to the bound, the session stays up.
+func TestMessagesWithinTheBoundKeepTheSession(t *testing.T) {
+	h := &chattyHealer{n: MaxHealerMessagesPerMinute - 1}
+	addr := startFlood(t, h)
+	l := runLink(t, testConfig(addr))
+	waitStatus(t, l, "ready")
+	time.Sleep(300 * time.Millisecond)
+	if starts, ends := h.sessions(); len(starts) != 1 || len(ends) != 0 {
+		t.Fatalf("sessions started %d, ended %d", len(starts), len(ends))
 	}
 }
