@@ -66,7 +66,9 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   it started, and treatment results go out first, so a flood of signals
   can't hold back results or heartbeats.
 - **Signal data** is JSON-like and nests at most 16 levels (`MaxDataDepth`;
-  the data object is level 1); deeper data is an error from `Signal`.
+  the data object is level 1); deeper data is an error from `Signal`. A
+  number that is not finite (NaN, ±Inf) goes out as the string `"NaN"`,
+  `"Infinity"` or `"-Infinity"`, as in protobuf's JSON.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384), this
   patient, not expired (expired more than 30 s ago, issued more than 30 s in

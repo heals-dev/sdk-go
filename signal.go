@@ -3,7 +3,9 @@ package heals
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,7 +24,7 @@ type Signal struct {
 	Source   string         // what reports it, e.g. "worker"
 	Subject  string         // what it is about, e.g. "orders"
 	Severity string         // debug, info, warning, error, critical; default error
-	Data     map[string]any // JSON-like, nested at most MaxDataDepth; keep it small and free of secrets
+	Data     map[string]any // JSON-like, nested at most MaxDataDepth; NaN and ±Inf go as strings; keep it small and free of secrets
 	At       time.Time      // default now
 }
 
@@ -80,12 +82,15 @@ func (p *Probe) wire(s Signal) (*healsv1.Signal, error) {
 	// Protobuf strings must be valid UTF-8: one bad string would make every
 	// batch that holds it fail to send. NUL goes too: a store may refuse it.
 	s.Kind, s.Source, s.Subject = valid(s.Kind), valid(s.Source), valid(s.Subject)
-	data, err := structpb.NewStruct(s.Data)
+	// Cleaned before it is converted: structpb refuses a key or string that
+	// is not UTF-8, and the signal would be lost instead of cleaned.
+	clean, ok := cleanMap(s.Data, 1)
+	if !ok {
+		return nil, fmt.Errorf("heals: signal data nested deeper than %d levels", MaxDataDepth)
+	}
+	data, err := structpb.NewStruct(clean)
 	if err != nil {
 		return nil, fmt.Errorf("heals: signal data: %w", err)
-	}
-	if !cleanStruct(data, 1) {
-		return nil, fmt.Errorf("heals: signal data nested deeper than %d levels", MaxDataDepth)
 	}
 	return &healsv1.Signal{
 		Id: newID(), Source: s.Source, Type: "heals.signal." + s.Kind, Subject: s.Subject,
@@ -99,41 +104,70 @@ func valid(s string) string {
 	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
 }
 
-// cleanStruct makes every key and string in s, at depth level, valid (see
-// valid); false when s nests deeper than MaxDataDepth.
-func cleanStruct(s *structpb.Struct, level int) bool {
+// cleanMap copies m, at depth level, with every key and string made valid
+// (see valid) and every number that is not finite (NaN, ±Inf: not JSON, and
+// a store may refuse them) made the string protobuf's JSON gives it ("NaN",
+// "Infinity", "-Infinity"); false when m nests deeper than MaxDataDepth.
+// Values of other types are left as they are, for structpb to take or refuse.
+func cleanMap(m map[string]any, level int) (map[string]any, bool) {
 	if level > MaxDataDepth {
-		return false
+		return nil, false
 	}
-	for k, v := range s.GetFields() {
-		if c := valid(k); c != k {
-			delete(s.Fields, k)
-			s.Fields[c] = v
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		c, ok := cleanAny(v, level)
+		if !ok {
+			return nil, false
 		}
-		if !cleanValue(v, level) {
-			return false
-		}
+		out[valid(k)] = c
 	}
-	return true
+	return out, true
 }
 
-func cleanValue(v *structpb.Value, level int) bool {
-	switch k := v.GetKind().(type) {
-	case *structpb.Value_StringValue:
-		k.StringValue = valid(k.StringValue)
-	case *structpb.Value_StructValue:
-		return cleanStruct(k.StructValue, level+1)
-	case *structpb.Value_ListValue:
+func cleanAny(v any, level int) (any, bool) {
+	switch v := v.(type) {
+	case string:
+		return valid(v), true
+	case float64:
+		return finite(v), true
+	case float32:
+		return finite(float64(v)), true
+	case json.Number:
+		// Out of a double's range parses as ±Inf (with an error).
+		if f, err := v.Float64(); err == nil || math.IsInf(f, 0) {
+			return finite(f), true
+		}
+		return v, true
+	case map[string]any:
+		return cleanMap(v, level+1)
+	case []any:
 		if level+1 > MaxDataDepth {
-			return false
+			return nil, false
 		}
-		for _, e := range k.ListValue.GetValues() {
-			if !cleanValue(e, level+1) {
-				return false
+		out := make([]any, len(v))
+		for i, e := range v {
+			c, ok := cleanAny(e, level+1)
+			if !ok {
+				return nil, false
 			}
+			out[i] = c
 		}
+		return out, true
 	}
-	return true
+	return v, true
+}
+
+// finite is f, or for NaN and ±Inf the string protobuf's JSON mapping uses.
+func finite(f float64) any {
+	switch {
+	case math.IsNaN(f):
+		return "NaN"
+	case math.IsInf(f, 1):
+		return "Infinity"
+	case math.IsInf(f, -1):
+		return "-Infinity"
+	}
+	return f
 }
 
 // cut makes s valid UTF-8 and at most n bytes, cutting on a rune boundary.

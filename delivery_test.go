@@ -2,8 +2,10 @@ package heals
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -235,5 +237,38 @@ func TestSignalTextHasNoNULAndDataIsBoundedInDepth(t *testing.T) {
 	}
 	if _, err := p.wire(Signal{Kind: "k", Source: "s", Data: list}); err == nil {
 		t.Fatalf("lists past the depth were taken: %v", err)
+	}
+}
+
+// Bytes that are not UTF-8 in signal data, keys or strings at any depth,
+// become U+FFFD: the signal is cleaned, not lost. Numbers that are not
+// finite become the strings protobuf's JSON gives them.
+func TestSignalDataIsCleanedNotRefused(t *testing.T) {
+	p, err := New(Config{Patient: "checkout", Healer: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := p.wire(Signal{Kind: "k", Source: "s", Data: map[string]any{
+		"bad\xff": "v\xfe", "l": []any{"x\xff", map[string]any{"k\xff": "y"}},
+		"nan": math.NaN(), "inf": math.Inf(1), "ninf": float32(math.Inf(-1)), "n": json.Number("1e999"), "ok": 1.5,
+	}})
+	if err != nil {
+		t.Fatalf("data with bad bytes was refused: %v", err)
+	}
+	f := w.GetData().GetFields()
+	if f["bad�"].GetStringValue() != "v�" {
+		t.Fatalf("data: %v", w.GetData())
+	}
+	l := f["l"].GetListValue().GetValues()
+	if l[0].GetStringValue() != "x�" || l[1].GetStructValue().GetFields()["k�"].GetStringValue() != "y" {
+		t.Fatalf("list: %v", l)
+	}
+	for k, want := range map[string]string{"nan": "NaN", "inf": "Infinity", "ninf": "-Infinity", "n": "Infinity"} {
+		if got := f[k].GetStringValue(); got != want {
+			t.Fatalf("%s: %v, want %q", k, f[k], want)
+		}
+	}
+	if f["ok"].GetNumberValue() != 1.5 {
+		t.Fatalf("ok: %v", f["ok"])
 	}
 }
