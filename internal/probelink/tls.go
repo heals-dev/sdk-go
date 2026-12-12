@@ -1,11 +1,14 @@
 package probelink
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
+	"time"
 )
 
 // Groups is the key exchange of the probe-link TLS profile: the P-384 +
@@ -68,4 +71,64 @@ func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 	cfg.RootCAs = roots
 	cfg.VerifyConnection = VerifyHealer(HealerID)
 	return cfg, nil
+}
+
+// ClientTLSWithCRL is ClientTLS that also refuses a healer whose certificate
+// the CA has revoked. On every handshake it reads crlFile (PEM or DER), so a
+// CRL replaced on disk applies from the next connection; the CRL must be
+// signed by the CA that issued the healer's certificate and not be past its
+// next update. A CRL that can't be read, parsed or trusted fails the
+// handshake: revocation is never skipped.
+func ClientTLSWithCRL(certFile, keyFile, caFile, crlFile string) (*tls.Config, error) {
+	cfg, err := ClientTLS(certFile, keyFile, caFile)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.ReadFile(crlFile); err != nil {
+		return nil, fmt.Errorf("CRL: %w", err)
+	}
+	// VerifyPeerCertificate, not VerifyConnection: a VerifyHealer hook set
+	// for another identity leaves the revocation check in place.
+	cfg.VerifyPeerCertificate = func(_ [][]byte, chains [][]*x509.Certificate) error {
+		return NotRevoked(crlFile, chains, time.Now())
+	}
+	return cfg, nil
+}
+
+// NotRevoked checks the healer certificate of the verified chains against
+// the CRL in crlFile, as of now; see ClientTLSWithCRL.
+func NotRevoked(crlFile string, chains [][]*x509.Certificate, now time.Time) error {
+	if len(chains) == 0 || len(chains[0]) < 2 {
+		return errors.New("revocation: no verified chain to the CA")
+	}
+	leaf, issuer := chains[0][0], chains[0][1]
+	data, err := os.ReadFile(crlFile)
+	if err != nil {
+		return fmt.Errorf("revocation: CRL: %w", err)
+	}
+	if block, _ := pem.Decode(data); block != nil {
+		if block.Type != "X509 CRL" {
+			return fmt.Errorf("revocation: CRL: a PEM %q block, not X509 CRL", block.Type)
+		}
+		data = block.Bytes
+	}
+	crl, err := x509.ParseRevocationList(data)
+	if err != nil {
+		return fmt.Errorf("revocation: CRL: %w", err)
+	}
+	if !bytes.Equal(crl.RawIssuer, issuer.RawSubject) {
+		return errors.New("revocation: the CRL is not from the healer certificate's issuer")
+	}
+	if err := crl.CheckSignatureFrom(issuer); err != nil {
+		return fmt.Errorf("revocation: CRL signature: %w", err)
+	}
+	if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate) {
+		return fmt.Errorf("revocation: the CRL expired at %s", crl.NextUpdate.UTC().Format(time.RFC3339))
+	}
+	for _, r := range crl.RevokedCertificateEntries {
+		if r.SerialNumber != nil && r.SerialNumber.Cmp(leaf.SerialNumber) == 0 {
+			return errors.New("revocation: the healer certificate is revoked")
+		}
+	}
+	return nil
 }

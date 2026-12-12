@@ -43,7 +43,13 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   probe never falls back to a classical group). The healer's certificate must
   chain to your CA, match the host name, and carry the URI SAN
   `spiffe://heals.dev/healer` (`heals.VerifyHealer` names another), so no
-  other certificate from the same CA can pose as the healer. Without TLS the probe
+  other certificate from the same CA can pose as the healer. With
+  `heals.ClientTLSWithCRL(cert, key, ca, crl)` a healer certificate the CA
+  has revoked is refused too: the CRL (PEM or DER) is read again on every
+  connection, must be signed by the CA that issued the healer's certificate
+  and not be past its next update, and one that can't be read or trusted
+  fails the connection rather than skipping the check. Keep it fresh on
+  disk; `heals.ClientTLS` checks no revocation. Without TLS the probe
   connects only to a healer on loopback: a 127.0.0.0/8 or ::1 address, or a
   name whose every address is loopback (the probe then dials that address);
   `heals.New` refuses any other address. Connecting (TCP and TLS) and the

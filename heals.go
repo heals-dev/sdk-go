@@ -187,6 +187,15 @@ func ClientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
 	return link.ClientTLS(certFile, keyFile, caFile)
 }
 
+// ClientTLSWithCRL is ClientTLS that also refuses a healer certificate the
+// CA has revoked: crlFile (PEM or DER, signed by the CA that issued the
+// healer's certificate) is read again on every connection, and one that
+// can't be read or trusted, or is past its next update, fails the
+// connection.
+func ClientTLSWithCRL(certFile, keyFile, caFile, crlFile string) (*tls.Config, error) {
+	return link.ClientTLSWithCRL(certFile, keyFile, caFile, crlFile)
+}
+
 // VerifyHealer returns a VerifyConnection hook that requires id, instead of
 // HealerID, in the healer's certificate:
 //

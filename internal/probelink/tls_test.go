@@ -58,7 +58,7 @@ func newCAWith(t *testing.T, alg string) *testCA {
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "heals test CA"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		SignatureAlgorithm: sig,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
@@ -113,6 +113,7 @@ func (ca *testCA) leaf(t *testing.T, name, host, uri string) (certFile, keyFile 
 type tlsHealer struct {
 	healsv1.UnimplementedProbeLinkServer
 	states chan tls.ConnectionState
+	serial *big.Int // of its certificate
 }
 
 func (h *tlsHealer) Connect(stream grpc.BidiStreamingServer[healsv1.ProbeMessage, healsv1.HealerMessage]) error {
@@ -156,7 +157,7 @@ func startTLSHealerAs(t *testing.T, ca *testCA, uri string) (*tlsHealer, string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &tlsHealer{states: make(chan tls.ConnectionState, 4)}
+	h := &tlsHealer{states: make(chan tls.ConnectionState, 4), serial: cert.Leaf.SerialNumber}
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)))
 	healsv1.RegisterProbeLinkServer(srv, h)
 	go func() { _ = srv.Serve(lis) }()
@@ -359,4 +360,93 @@ func TestVerifyHealerTakesAnotherIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = conn.Close()
+}
+
+// crl writes a CRL from ca revoking serials, valid until next, as PEM or DER.
+func (ca *testCA) crl(t *testing.T, name string, next time.Time, der bool, serials ...*big.Int) string {
+	t.Helper()
+	tmpl := &x509.RevocationList{Number: big.NewInt(time.Now().UnixNano()), ThisUpdate: time.Now().Add(-time.Minute), NextUpdate: next}
+	for _, s := range serials {
+		tmpl.RevokedCertificateEntries = append(tmpl.RevokedCertificateEntries, x509.RevocationListEntry{SerialNumber: s, RevocationTime: time.Now()})
+	}
+	raw, err := x509.CreateRevocationList(rand.Reader, tmpl, ca.cert, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if der {
+		path := filepath.Join(ca.dir, name)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	return ca.write(t, name, "X509 CRL", raw)
+}
+
+// With a CRL, a healer certificate the CA revoked is refused; a CRL that
+// can't be trusted (another CA's, expired, gone, not a CRL) refuses the
+// connection too, and the CRL is read again on every handshake.
+func TestClientTLSWithCRLRefusesARevokedHealer(t *testing.T) {
+	ca, other := newCA(t), newCA(t)
+	h, addr := startTLSHealer(t, ca)
+	certFile, keyFile := ca.leaf(t, "probe", "", "spiffe://heals.dev/probe/k8s")
+	hour := time.Now().Add(time.Hour)
+	crlFile := filepath.Join(ca.dir, "current.crl")
+	use := func(path string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(crlFile, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	use(ca.crl(t, "empty.crl", hour, false))
+	cfg, err := ClientTLSWithCRL(certFile, keyFile, filepath.Join(ca.dir, "ca.crt"), crlFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ServerName = "localhost"
+	dial := func() error {
+		conn, err := tls.Dial("tcp", addr, cfg)
+		if err == nil {
+			_ = conn.Close()
+		}
+		return err
+	}
+	if err := dial(); err != nil {
+		t.Fatalf("CRL without the healer: %v", err)
+	}
+	use(ca.crl(t, "other.crl", hour, true, big.NewInt(42)))
+	if err := dial(); err != nil {
+		t.Fatalf("DER CRL without the healer: %v", err)
+	}
+	for name, path := range map[string]string{
+		"revoked":       ca.crl(t, "revoked.crl", hour, false, h.serial),
+		"revoked (DER)": ca.crl(t, "revoked.der", hour, true, big.NewInt(42), h.serial),
+		"another CA's":  other.crl(t, "foreign.crl", hour, false),
+		"expired":       ca.crl(t, "stale.crl", time.Now().Add(-time.Second), false),
+		"not a CRL":     filepath.Join(ca.dir, "ca.crt"),
+	} {
+		use(path)
+		if err := dial(); err == nil || !strings.Contains(err.Error(), "revocation") {
+			t.Fatalf("%s: got %v, want a revocation error", name, err)
+		}
+	}
+	// Another identity (VerifyHealer) keeps the revocation check.
+	use(ca.crl(t, "revoked2.crl", hour, false, h.serial))
+	cfg.VerifyConnection = VerifyHealer(HealerID)
+	if err := dial(); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("with VerifyHealer: got %v, want revoked", err)
+	}
+	if err := os.Remove(crlFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := dial(); err == nil || !strings.Contains(err.Error(), "revocation") {
+		t.Fatalf("CRL gone: got %v", err)
+	}
+	if _, err := ClientTLSWithCRL(certFile, keyFile, filepath.Join(ca.dir, "ca.crt"), crlFile); err == nil {
+		t.Fatal("a missing CRL file: want an error")
+	}
 }
