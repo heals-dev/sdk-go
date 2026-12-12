@@ -222,7 +222,9 @@ func (e *executor) refuse(env *healsv1.SignedEnvelope, step *healsv1.TreatmentSt
 // nothing runs. A remedy that overran (FAILED, with an undo_ref) is rolled
 // back too if it completes. Several results are rolled back together, under
 // one hold of the lock, newest apply first: each undo restores the state
-// its apply found, so the oldest must be undone last.
+// its apply found, so the oldest must be undone last. One with a newer apply
+// outside the batch (a step of a later session that ran first) is not
+// rolled back, only logged: its undo would revert that apply too.
 func (e *executor) undelivered(results ...*healsv1.TreatmentResult) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -245,7 +247,16 @@ func (e *executor) undelivered(results ...*healsv1.TreatmentResult) {
 	// Newest first; a ref no longer kept (it can't be rolled back) sorts
 	// last, and rollBackLocally logs it.
 	sort.SliceStable(refs, func(i, j int) bool { return e.undo[refs[i]].seq > e.undo[refs[j]].seq })
-	for _, ref := range refs {
+	for i, ref := range refs {
+		// An apply that isn't the newest, but for the newer ones in this
+		// batch, is left alone: another apply ran after it (a step of a later
+		// session that got the lock first), and its undo would bring back the
+		// state from before it under that apply. Every apply counts, by its
+		// seq, whether or not its undo is still kept.
+		if u, ok := e.undo[ref]; ok && e.undoSeq-u.seq > uint64(i) {
+			e.log.Warn("heals: undelivered step not rolled back: a later step was applied after it", "undo_ref", link.LogString(ref))
+			continue
+		}
 		e.rollBackLocally(ref)
 	}
 }

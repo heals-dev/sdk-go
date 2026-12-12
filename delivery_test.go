@@ -427,3 +427,48 @@ func TestUndeliveredStepsAreRolledBackNewestFirst(t *testing.T) {
 		t.Fatalf("state %v after rolling back both, want 0", state)
 	}
 }
+
+// An undelivered apply is not rolled back once a later step was applied
+// after it (a step of the next session that got the executor first): its
+// undo would bring back the state from before it, under the later apply.
+// A batch whose own steps are the newest is rolled back as before.
+func TestAnUndeliveredStepIsNotRolledBackUnderALaterApply(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := 0.0
+	remedies := map[string]Remedy{
+		"set": {Name: "set", Description: "x",
+			Apply: func(_ context.Context, p map[string]any) (any, error) {
+				was := state
+				state = p["to"].(float64)
+				return was, nil
+			},
+			Rollback: func(_ context.Context, undo any) error { state = undo.(float64); return nil }},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: time.Second, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	set := func(session string, to float64) *healsv1.TreatmentResult {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			s.Remedy, s.SessionId = "set", session
+			s.Params, _ = structpb.NewStruct(map[string]any{"to": to})
+		}).GetTreatment().GetEnvelope()
+		r := e.handle(context.Background(), "checkout", session, env)
+		if r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+			t.Fatalf("set %v: %v", to, r)
+		}
+		return r
+	}
+	a1, a2 := set("old", 1), set("old", 2)
+	b := set("new", 3)
+	e.undelivered(a1, a2)
+	if state != 3 {
+		t.Fatalf("state %v: the old session's steps were rolled back under the new one's", state)
+	}
+	// The new session's step, the newest, is still rolled back if undelivered.
+	e.undelivered(b)
+	if state != 2 {
+		t.Fatalf("state %v after rolling back the newest, want 2", state)
+	}
+}
