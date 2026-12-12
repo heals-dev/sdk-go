@@ -649,3 +649,111 @@ func TestAnUndeliveredStepIsNotRolledBackUnderOneThatStays(t *testing.T) {
 		t.Fatal("the older step's undo was used up")
 	}
 }
+
+// Two remedies that overran, with nothing kept between them: when the older,
+// undelivered, lands while the newer still runs, it is not rolled back under
+// the newer one; its undo is kept.
+func TestALateUndeliveredStepIsNotRolledBackUnderALaterLateOne(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	state := 0.0
+	gates := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	remedies := map[string]Remedy{
+		"slow": {Name: "slow", Description: "x",
+			Apply: func(_ context.Context, p map[string]any) (any, error) {
+				mu.Lock()
+				was := state
+				mu.Unlock()
+				<-gates[int(p["gate"].(float64))]
+				mu.Lock()
+				defer mu.Unlock()
+				state = p["to"].(float64)
+				return was, nil
+			},
+			Rollback: func(_ context.Context, undo any) error {
+				mu.Lock()
+				defer mu.Unlock()
+				state = undo.(float64)
+				return nil
+			}},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: 50 * time.Millisecond, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	run := func(gate int, to float64) *healsv1.TreatmentResult {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			s.Remedy = "slow"
+			s.Params, _ = structpb.NewStruct(map[string]any{"gate": float64(gate), "to": to})
+		}).GetTreatment().GetEnvelope()
+		r := e.handle(context.Background(), "checkout", "s", env)
+		if r.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED || r.GetUndoRef() == "" {
+			t.Fatalf("overrun: %v", r)
+		}
+		return r
+	}
+	a := run(0, 1)
+	run(1, 2)
+	e.undelivered(a)
+	close(gates[0])
+	waitFor(t, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return len(e.late) == 1
+	})
+	mu.Lock()
+	got := state
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("state %v, want 1: the older late step was undone under the newer", got)
+	}
+	e.mu.Lock()
+	_, kept := e.undo[a.GetUndoRef()]
+	e.mu.Unlock()
+	if !kept {
+		t.Fatal("the older late step's undo was not kept")
+	}
+	close(gates[1])
+	landed(t, e)
+}
+
+// The healer's rollback of an older step X, run after A applied, is a change
+// too: A undelivered is then not rolled back here, which would bring X's
+// effect back (A's undo restores the state X left). The same for a step that
+// overran and lands after the rollback.
+func TestAnUndeliveredStepIsNotRolledBackAfterAnOlderOneWas(t *testing.T) {
+	key := newKey(t)
+	release := make(chan struct{})
+	e, state, set := lateSetter(t, key, release)
+	rollback := func(ref string) {
+		env := key.treatment(t, func(s *healsv1.TreatmentStep) {
+			s.Remedy, s.SessionId = "set", "s"
+			s.Action, s.UndoRef, s.Params = healsv1.Action_ACTION_ROLLBACK, ref, nil
+		}).GetTreatment().GetEnvelope()
+		if r := e.handle(context.Background(), "checkout", "s", env); r.GetOutcome() != healsv1.Outcome_OUTCOME_ROLLED_BACK {
+			t.Fatalf("rollback: %v", r)
+		}
+	}
+	x, a := set("s", 2), set("s", 3)
+	rollback(x.GetUndoRef())
+	if state() != 0 {
+		t.Fatalf("state %v after the rollback of x, want 0", state())
+	}
+	e.undelivered(a)
+	if state() != 0 {
+		t.Fatalf("state %v: x's effect came back", state())
+	}
+	y := set("s", 5)
+	late := set("s", 1)
+	if late.GetOutcome() != healsv1.Outcome_OUTCOME_FAILED {
+		t.Fatalf("overrun: %v", late)
+	}
+	e.undelivered(late)
+	rollback(y.GetUndoRef())
+	close(release)
+	landed(t, e)
+	if state() != 1 {
+		t.Fatalf("state %v, want 1: y's effect came back", state())
+	}
+}

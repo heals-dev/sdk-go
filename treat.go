@@ -72,15 +72,20 @@ type executor struct {
 	undo     map[string]undoEntry
 	// late holds the undo refs of remedies that overran and may still
 	// complete (see lateApply).
-	late    map[string]lateApply
-	undoSeq uint64 // insertion order of undo entries: the lowest is the oldest
-	maxUndo int    // maxUndo; a field so tests can lower it
+	late map[string]lateApply
+	// undoSeq counts the changes made here: each apply kept or overrun takes
+	// the next (its undo entry's seq, or its lateApply start), and each
+	// rollback the healer asked for takes one too. The highest is the newest
+	// change: an undo is run here only on a state no change has touched
+	// since its apply.
+	undoSeq uint64
+	maxUndo int // maxUndo; a field so tests can lower it
 }
 
-// lateApply is a remedy that overran: start is undoSeq when it started, so
-// an apply kept after that is known to be later; undelivered is set once
-// its result was undelivered, so the undo is rolled back locally as it
-// lands instead of kept, unless a later apply was kept meanwhile.
+// lateApply is a remedy that overran: start is its own undoSeq, taken as it
+// overran, so any change after it is known to be later; undelivered is set
+// once its result was undelivered, so the undo is rolled back locally as it
+// lands instead of kept, unless a later change was made meanwhile.
 type lateApply struct {
 	start       uint64
 	undelivered bool
@@ -264,13 +269,14 @@ func (e *executor) undelivered(results ...*healsv1.TreatmentResult) {
 		switch u, ok := e.undo[ref]; {
 		case stays:
 			e.log.Warn("heals: undelivered step not rolled back: a newer one stays applied", "undo_ref", link.LogString(ref))
-		// An apply that isn't the newest, but for the newer ones in this
-		// batch, is left alone: another apply ran after it (a step of a later
-		// session that got the lock first), and its undo would bring back the
-		// state from before it under that apply. Every apply counts, by its
-		// seq, whether or not its undo is still kept.
+		// An apply that isn't the newest change, but for the newer ones in
+		// this batch, is left alone: another change came after it (a step of
+		// a later session that got the lock first, one that overran, or the
+		// healer's rollback of an older step), and its undo would bring back
+		// the state from before it under that change. Every change counts, by
+		// its seq, whether or not its undo is still kept.
 		case ok && e.undoSeq-u.seq > uint64(i):
-			e.log.Warn("heals: undelivered step not rolled back: a later step was applied after it", "undo_ref", link.LogString(ref))
+			e.log.Warn("heals: undelivered step not rolled back: a later step was applied or rolled back after it", "undo_ref", link.LogString(ref))
 			stays = true
 		case ok && e.lateSince(u.seq):
 			e.log.Warn("heals: undelivered step not rolled back: a later step that overran may still complete", "undo_ref", link.LogString(ref))
@@ -357,6 +363,9 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 			// outcome: a rollback that fails or overruns can't run twice.
 			entry := e.undo[ref]
 			delete(e.undo, ref)
+			// A change too: an older step undone under a newer one changes
+			// the state the newer one's undo would restore.
+			e.undoSeq++
 			err = safe(ctx, func(ctx context.Context) error { return r.Rollback(ctx, entry.undo) })
 		}
 		if err != nil {
@@ -369,7 +378,6 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 		// is reported FAILED with this ref, and if it still completes, its undo
 		// is kept under it so the healer can roll it back.
 		ref := newRef()
-		start := e.undoSeq
 		var (
 			lmu            sync.Mutex
 			finished, late bool
@@ -397,7 +405,10 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 		lmu.Unlock()
 		switch {
 		case late:
-			e.late[ref] = lateApply{start: start}
+			// Its own seq: another apply that overruns after it, with
+			// nothing kept between, is still later.
+			e.undoSeq++
+			e.late[ref] = lateApply{start: e.undoSeq}
 			res.Outcome, res.UndoRef = healsv1.Outcome_OUTCOME_FAILED, ref
 			res.Detail = "overran deadline; if it still completes, undo_ref " + ref + " rolls it back"
 		case err != nil:
@@ -413,26 +424,25 @@ func (e *executor) run(ctx context.Context, s *healsv1.TreatmentStep, params map
 
 // keepLate registers the undo of a remedy that completed after its deadline
 // (and was reported FAILED), so the healer can still roll it back. One whose
-// result was undelivered is rolled back here instead, unless another apply
-// was kept since it started (a step of a later session that ran while it
-// overran): its undo would then revert that apply too, so it is kept and
-// logged, and ordered by its start, so undelivered takes that apply as the
-// later one too.
+// result was undelivered is rolled back here instead, unless anything changed
+// since it started (a step of a later session that ran while it overran,
+// another that overran, or a rollback the healer asked for): its undo would
+// then revert that change too, so it is kept and logged. It is kept under the
+// seq it overran with, so undelivered takes those changes as later too.
 func (e *executor) keepLate(ref, remedy string, undo any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	l := e.late[ref]
+	l, ok := e.late[ref]
 	delete(e.late, ref)
-	later := e.undoSeq != l.start
-	e.keepUndo(ref, remedy, undo)
-	if later {
-		u := e.undo[ref]
-		u.seq = l.start
-		e.undo[ref] = u
+	if !ok {
+		e.keepUndo(ref, remedy, undo)
+		return
 	}
+	later := e.undoSeq != l.start
+	e.keepUndoAs(ref, remedy, undo, l.start)
 	switch {
 	case l.undelivered && later:
-		e.log.Warn("heals: undelivered step not rolled back: a later step was applied after it", "undo_ref", link.LogString(ref))
+		e.log.Warn("heals: undelivered step not rolled back: a later step was applied or rolled back after it", "undo_ref", link.LogString(ref))
 		return
 	case l.undelivered:
 		e.rollBackLocally(ref)
@@ -441,9 +451,16 @@ func (e *executor) keepLate(ref, remedy string, undo any) {
 	e.log.Warn("remedy completed after its deadline; its undo is kept", "remedy", link.LogString(remedy), "undo_ref", link.LogString(ref))
 }
 
-// keepUndo stores an undo under ref, first forgetting the oldest entries
-// past maxUndo. Called with e.mu held.
+// keepUndo stores the undo of a new apply under ref, the newest. Called with
+// e.mu held.
 func (e *executor) keepUndo(ref, remedy string, undo any) {
+	e.undoSeq++
+	e.keepUndoAs(ref, remedy, undo, e.undoSeq)
+}
+
+// keepUndoAs stores an undo under ref with a given seq, first forgetting the
+// oldest entries past maxUndo. Called with e.mu held.
+func (e *executor) keepUndoAs(ref, remedy string, undo any, seq uint64) {
 	for len(e.undo) >= e.maxUndo {
 		oldest, seq := "", uint64(0)
 		for r, u := range e.undo {
@@ -453,8 +470,7 @@ func (e *executor) keepUndo(ref, remedy string, undo any) {
 		}
 		delete(e.undo, oldest)
 	}
-	e.undoSeq++
-	e.undo[ref] = undoEntry{remedy: remedy, undo: undo, at: e.mono(), seq: e.undoSeq}
+	e.undo[ref] = undoEntry{remedy: remedy, undo: undo, at: e.mono(), seq: seq}
 }
 
 // safe runs a remedy with its deadline; a panic or an overrun is an error,
