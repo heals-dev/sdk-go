@@ -49,7 +49,13 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   connection, must be signed by the CA that issued the healer's certificate
   and not be past its next update, and one that can't be read or trusted
   fails the connection rather than skipping the check. Keep it fresh on
-  disk; `heals.ClientTLS` checks no revocation. Without TLS the probe
+  disk; `heals.ClientTLS` checks no revocation. The healer's certificate is
+  checked when a connection is made, so a session lasts at most an hour
+  (less a random tenth): it ends once nothing of it is in flight (no step
+  running, every result confirmed), or six minutes later regardless, and
+  the probe reconnects at once. A certificate revoked, or expired, while a
+  session is open so stops being trusted within about an hour, however the
+  peer answers; restart the probe to drop it sooner. Without TLS the probe
   connects only to a healer on loopback: a 127.0.0.0/8 or ::1 address, or a
   name whose every address is loopback (the probe then dials that address);
   `heals.New` refuses any other address. Connecting (TCP and TLS) and the

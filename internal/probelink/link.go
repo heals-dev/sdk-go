@@ -30,7 +30,9 @@
 // heartbeat is logged as possibly undelivered (see unconfirmed).
 //
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
-// 1.3, hybrid post-quantum key exchange); its certificate names the probe
+// 1.3, hybrid post-quantum key exchange), checked when each connection is
+// made: a session lasts at most MaxSessionAge, so a healer certificate
+// revoked or expired meanwhile is checked again within it. Its certificate names the probe
 // (spiffe://heals.dev/patient/<name> for an SDK probe, spiffe://heals.dev/probe/<id> for a multi-patient one). Without it the link is plaintext, which the
 // healer only accepts on loopback.
 package probelink
@@ -120,6 +122,21 @@ const MaxHealerMessagesPerMinute = 1000
 // sends its pending batches, twice a second.
 const StableSession = 10 * time.Second
 
+// MaxSessionAge bounds how long one session lasts: the healer's certificate
+// (its chain, expiry and, with ClientTLSWithCRL, the CRL) is checked only
+// when a connection is made, so a session ends after at most this long (less
+// a random jitter of up to a tenth, so many probes don't reconnect at once)
+// and the next connection checks it again. A certificate revoked or expired
+// meanwhile so stops being trusted within MaxSessionAge, however the peer
+// answers. The session ends once no step of it is in flight and every result
+// it sent is confirmed, so the end doesn't make a result undelivered, but no
+// later than a tenth past MaxSessionAge whatever is in flight; the probe then
+// reconnects at once.
+const MaxSessionAge = time.Hour
+
+// errSessionAged ends a session that reached its maximum age.
+var errSessionAged = errors.New("the session reached its maximum age")
+
 // errFlooded ends a session whose healer sent more than
 // MaxHealerMessagesPerMinute.
 var errFlooded = errors.New("the healer sent too many messages")
@@ -201,6 +218,9 @@ type Link struct {
 	// must have lasted from then to start the backoff over (StableSession).
 	welcomed    time.Time
 	stableAfter time.Duration
+	// maxAge is MaxSessionAge, and ageGrace how long past it a session with
+	// something in flight may go on (a tenth of it); fields for tests.
+	maxAge, ageGrace time.Duration
 	// unconfirmed is the current session's results sent but not yet known
 	// to have been read; only Run's goroutine uses it (heard aside).
 	unconfirmed *unconfirmed
@@ -236,6 +256,12 @@ func (u *unconfirmed) sent(r *healsv1.TreatmentResult) {
 		u.results = u.results[1:]
 	}
 	u.results = append(u.results, sentResult{r, u.beats + 1})
+}
+
+// settled reports whether every result sent has been confirmed.
+func (u *unconfirmed) settled() bool {
+	u.prune()
+	return len(u.results) == 0
 }
 
 // prune forgets the results the healer has confirmed.
@@ -329,7 +355,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: StableSession}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: StableSession, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
 }
 
 // Enqueue buffers a signal, dropping the oldest when the buffer is full. A
@@ -389,7 +415,8 @@ func (l *Link) Run(ctx context.Context) {
 		// backoff over, so a link that was healthy reconnects at once, however
 		// many times it has reconnected before; one ended soon after Welcome
 		// backs off further.
-		if !l.welcomed.IsZero() && time.Since(l.welcomed) >= l.stableAfter {
+		// So does one that ended at its maximum age: it was healthy.
+		if errors.Is(err, errSessionAged) || !l.welcomed.IsZero() && time.Since(l.welcomed) >= l.stableAfter {
 			backoff = l.cfg.MinBackoff
 		}
 		wait := backoff
@@ -539,13 +566,30 @@ func (l *Link) session(ctx context.Context) error {
 	defer flush.Stop()
 	beat := time.NewTicker(hb)
 	defer beat.Stop()
+	age := time.NewTimer(l.maxAge - time.Duration(rand.Int64N(int64(l.maxAge)/10+1)))
+	defer age.Stop()
+	overdue := time.NewTimer(l.maxAge + l.ageGrace)
+	defer overdue.Stop()
+	aged := false
 
 	for {
 		// Results first, whatever else is due.
 		if err := l.sendResults(out, results); err != nil {
 			return err
 		}
+		// Past its maximum age the session ends as soon as nothing of it is
+		// in flight: no step running or result queued, none unconfirmed.
+		if aged && results.idle() && conf.settled() {
+			_ = stream.CloseSend()
+			return errSessionAged
+		}
 		select {
+		case <-age.C:
+			aged = true
+		case <-overdue.C:
+			// A tenth past it, in flight or not: the bound holds whatever the
+			// peer keeps going.
+			return errSessionAged
 		case <-ctx.Done():
 			_ = stream.CloseSend()
 			return ctx.Err()
@@ -824,6 +868,14 @@ func (o *outbox) leftover() []queued {
 	items := o.items
 	o.items, o.refused = nil, 0
 	return items
+}
+
+// idle reports whether no step of the session is running and no result
+// waits to be sent.
+func (o *outbox) idle() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.running == 0 && len(o.items) == 0
 }
 
 // refusal queues a busy refusal unless maxRefusalsQueued already wait.
