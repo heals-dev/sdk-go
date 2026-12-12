@@ -71,3 +71,40 @@ func TestAStepRefusedByValidateCountsTowardsTheLimit(t *testing.T) {
 		t.Fatalf("validate ran %d times, want 3", validated)
 	}
 }
+
+// A wall clock stepped back past the time a nonce was forgotten at doesn't
+// make its step fresh again: the executor's time never moves back.
+func TestAClockSteppedBackDoesNotReadmitAForgottenNonce(t *testing.T) {
+	key := newKey(t)
+	keys, err := admission.ReadPinned(key.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := 0
+	remedies := map[string]Remedy{
+		"bump": {Name: "bump", Description: "x", Reversibility: ForwardOnly,
+			Apply: func(context.Context, map[string]any) (any, error) { runs++; return nil, nil }},
+	}
+	e := newExecutor(Config{Patient: "checkout", RemedyTimeout: time.Second, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}, keys, remedies)
+	start := time.Now()
+	clock := start
+	e.now = func() time.Time { return clock }
+	signed := key.treatment(t, func(s *healsv1.TreatmentStep) { s.Remedy = "bump" }).GetTreatment().GetEnvelope()
+	if r := e.handle(context.Background(), "checkout", "s", signed); r.GetOutcome() != healsv1.Outcome_OUTCOME_APPLIED {
+		t.Fatalf("first send: %v", r)
+	}
+	// Later, past the step's expiry, any step makes the executor forget its
+	// nonce; then the clock steps back.
+	clock = start.Add(10 * time.Minute)
+	e.handle(context.Background(), "checkout", "s", &healsv1.SignedEnvelope{KeyId: "nobody"})
+	if len(e.nonces) != 0 {
+		t.Fatal("the nonce was not forgotten")
+	}
+	clock = start
+	if r := e.handle(context.Background(), "checkout", "s", signed); r.GetRejectReason() != healsv1.RejectReason_REJECT_REASON_EXPIRED {
+		t.Fatalf("after the clock stepped back: %v", r)
+	}
+	if runs != 1 {
+		t.Fatalf("runs: %d", runs)
+	}
+}

@@ -50,7 +50,12 @@ type executor struct {
 	// before the remedy (or rollback) runs.
 	kill atomic.Bool
 
-	mu     sync.Mutex
+	mu sync.Mutex
+	// latest is the latest time a step was handled at. The time handle
+	// goes by never moves back past it: a nonce is forgotten once that time
+	// is past its expiry, so a wall clock stepped back (NTP, a VM resume)
+	// must not make its step fresh again.
+	latest time.Time
 	nonces map[string]time.Time
 	// started is when nonces was created: steps issued before it are
 	// refused, so a restart (an empty store) can't readmit a step that ran.
@@ -106,7 +111,12 @@ func (e *executor) handle(ctx context.Context, patient, session string, env *hea
 	if ctx.Err() != nil {
 		return e.refuse(env, nil, admission.Replay, "its session ended")
 	}
-	now := e.now()
+	// The wall clock (step times are compared with it), never behind latest.
+	now := e.now().Round(0)
+	if now.Before(e.latest) {
+		now = e.latest
+	}
+	e.latest = now
 	e.prune(now)
 	if len(e.badSigs) >= maxBadSignatures {
 		return e.refuse(env, nil, admission.RateLimited, "too many bad signatures; not verified")
