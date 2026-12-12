@@ -71,8 +71,8 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   (counted across sessions, so ending one and reconnecting doesn't start
   the minute over) end the session, and the probe waits the
   maximum backoff before it reconnects; a step refused before its signature
-  is checked has only its treatment id and step index read from its payload,
-  never its params. Strings from the healer are logged quoted and cut to 200 bytes.
+  is checked has only its treatment id and step index read from its payload
+  (among its first 32 fields), never its params. Strings from the healer are logged quoted and cut to 200 bytes.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their
   hex, so a step signed for one connection never runs on another, whoever

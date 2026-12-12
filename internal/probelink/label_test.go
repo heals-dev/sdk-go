@@ -44,3 +44,23 @@ func TestLabelReadsOnlyTheIdAndIndex(t *testing.T) {
 		}
 	}
 }
+
+// Label stops after MaxLabelFields fields, so a payload of thousands of
+// tiny fields costs no more to refuse than a real step.
+func TestLabelReadsABoundedNumberOfFields(t *testing.T) {
+	var b []byte
+	for range MaxLabelFields {
+		b = protowire.AppendTag(b, 9, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+	}
+	b = protowire.AppendTag(b, 1, protowire.BytesType)
+	b = protowire.AppendString(b, "past-the-bound")
+	if id, _ := Label(b); id != "" {
+		t.Fatalf("read %q past %d fields", id, MaxLabelFields)
+	}
+	// Within the bound it is read.
+	b = append(protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), "first"), b...)
+	if id, _ := Label(b); id != "first" {
+		t.Fatalf("id %q", id)
+	}
+}
