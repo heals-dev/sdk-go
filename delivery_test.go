@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -302,6 +304,58 @@ func TestHugeSignalDataIsDroppedBeforeItIsConverted(t *testing.T) {
 	near := map[string]any{"s": strings.Repeat("x", 60<<10), "l": make([]any, 500)}
 	if w, err := p.wire(Signal{Kind: "log", Source: "w", Data: near}); err != nil || proto.Size(w) > link.MaxSignalBytes {
 		t.Fatalf("data under the limit: %v", err)
+	}
+}
+
+// allocated is the bytes f allocates.
+func allocated(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+// A huge map, []byte value, kind, source or subject is charged to the
+// signal's budget before it is copied: the signal is dropped having cost
+// far less than its size.
+func TestEveryPartOfASignalIsChargedBeforeItIsCopied(t *testing.T) {
+	p, err := New(Config{Patient: "checkout", Healer: "127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.Start(ctx)
+	bigMap := make(map[string]any, 200_000)
+	for i := range 200_000 {
+		bigMap[strconv.Itoa(i)] = nil
+	}
+	big := strings.Repeat("x", 8<<20)
+	for name, s := range map[string]Signal{
+		"map":     {Kind: "log", Source: "w", Data: map[string]any{"m": bigMap}},
+		"bytes":   {Kind: "log", Source: "w", Data: map[string]any{"b": []byte(big)}},
+		"kind":    {Kind: big, Source: "w"},
+		"source":  {Kind: "log", Source: big},
+		"subject": {Kind: "log", Source: "w", Subject: big},
+	} {
+		dropped := p.link.Stats().Dropped
+		if n := allocated(func() {
+			if err := p.Signal(s); err != nil {
+				t.Fatal(err)
+			}
+		}); n > 1<<20 {
+			t.Fatalf("%s: %d bytes allocated for a signal that is dropped", name, n)
+		}
+		if p.link.Stats().Dropped != dropped+1 {
+			t.Fatalf("%s: not dropped", name)
+		}
+	}
+	// []byte under the limit goes as structpb would send it, base64.
+	w, err := p.wire(Signal{Kind: "log", Source: "w", Data: map[string]any{"b": []byte{1, 2, 3}}})
+	if err != nil || w.GetData().GetFields()["b"].GetStringValue() != "AQID" {
+		t.Fatalf("bytes: %v %v", w.GetData(), err)
 	}
 }
 

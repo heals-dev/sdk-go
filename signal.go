@@ -2,6 +2,7 @@ package heals
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -94,12 +95,17 @@ func (p *Probe) wire(s Signal) (*healsv1.Signal, error) {
 	if s.At.IsZero() || at.CheckValid() != nil {
 		at = timestamppb.Now()
 	}
+	// The kind, source and subject are sent too: charged before they are
+	// copied, so a huge one is dropped like huge data, without a copy.
+	c := cleaner{left: link.MaxSignalBytes}
+	if err := c.spend(len(s.Kind) + len(s.Source) + len(s.Subject)); err != nil {
+		return nil, err
+	}
 	// Protobuf strings must be valid UTF-8: one bad string would make every
 	// batch that holds it fail to send. NUL goes too: a store may refuse it.
 	s.Kind, s.Source, s.Subject = valid(s.Kind), valid(s.Source), valid(s.Subject)
 	// Cleaned before it is converted: structpb refuses a key or string that
 	// is not UTF-8, and the signal would be lost instead of cleaned.
-	c := cleaner{left: link.MaxSignalBytes}
 	clean, err := c.cleanMap(s.Data, 1)
 	if err != nil {
 		return nil, err
@@ -122,8 +128,9 @@ func valid(s string) string {
 
 // cleaner cleans signal data (see cleanMap) within a budget of encoded
 // bytes: it counts a lower bound of the encoded size (at least 2 bytes for
-// every value, and every key and string its length) and stops once that
-// passes the budget, so data far too large to send costs about
+// every value, every key and string its length, and a []byte the length of
+// its base64) and stops once that passes the budget, each container's share
+// spent before it is copied, so data far too large to send costs about
 // MaxSignalBytes/2 steps here, not a full copy and conversion.
 type cleaner struct{ left int }
 
@@ -144,9 +151,13 @@ func (c *cleaner) cleanMap(m map[string]any, level int) (map[string]any, error) 
 	if level > MaxDataDepth {
 		return nil, errTooDeep
 	}
+	// Spent before the copy is made: a huge map costs nothing here.
+	if err := c.spend(2 * len(m)); err != nil {
+		return nil, err
+	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		if err := c.spend(2 + len(k)); err != nil {
+		if err := c.spend(len(k)); err != nil {
 			return nil, err
 		}
 		cv, err := c.cleanAny(v, level)
@@ -168,6 +179,12 @@ func (c *cleaner) cleanAny(v any, level int) (any, error) {
 			return nil, err
 		}
 		return valid(v), nil
+	case []byte:
+		// structpb sends bytes as their base64: spent before it is made.
+		if err := c.spend(base64.StdEncoding.EncodedLen(len(v))); err != nil {
+			return nil, err
+		}
+		return base64.StdEncoding.EncodeToString(v), nil
 	case float64:
 		return finite(v), nil
 	case float32:
