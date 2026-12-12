@@ -111,7 +111,11 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
   newest first, so each undo restores the state its apply found. A remedy that started is not cut short by its session
   ending. The healer marks such a step unknown and freezes the patient
   until a human looks. A result whose send failed may have reached the
-  healer: it is logged, not rolled back.
+  healer: it is logged, not rolled back. So is a result sent on a session
+  that ended before the healer answered a later heartbeat (the protocol has
+  no acknowledgement for results, and a send returns once the message is
+  queued): it may have been lost on the way, so it is logged with its undo
+  ref as possibly undelivered.
 - **Text is made valid UTF-8** before it goes out (bad bytes and NUL become
   U+FFFD, in signal data too), and cut on a character boundary, so one bad
   string can't stop the link. An error whose text can't be rendered is

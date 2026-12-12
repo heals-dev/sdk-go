@@ -25,6 +25,8 @@
 // session ended, or whose result was still queued then, is handed to
 // Config.Undelivered (the executor logs it and rolls an applied step back
 // locally): the healer marks such a step unknown and freezes the patient.
+// A result sent on a session that ends before the healer answered a later
+// heartbeat is logged as possibly undelivered (see unconfirmed).
 //
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
 // 1.3, hybrid post-quantum key exchange); its certificate names the probe
@@ -170,6 +172,61 @@ type Link struct {
 	// welcomed is set by a session that got its Welcome; only Run's
 	// goroutine reads or writes it.
 	welcomed bool
+	// unconfirmed is the current session's results sent but not yet known
+	// to have been read; only Run's goroutine uses it (heard aside).
+	unconfirmed *unconfirmed
+}
+
+// maxUnconfirmed is how many sent results a session keeps until they are
+// confirmed; past it the oldest is forgotten.
+const maxUnconfirmed = 64
+
+// unconfirmed tracks the results a session sent. The protocol has no
+// acknowledgement for a result, and a send returns once the message is
+// queued, not received; but the healer reads the stream in order and answers
+// every heartbeat, so its k-th answer means it has read the k-th heartbeat,
+// and with it every result sent before that. A result is confirmed once the
+// healer has answered a heartbeat sent after it; those still unconfirmed
+// when the session ends are logged as possibly undelivered (not rolled back:
+// the healer may have them).
+type unconfirmed struct {
+	beats   uint64        // heartbeats sent
+	heard   atomic.Uint64 // heartbeats answered
+	results []sentResult
+}
+
+type sentResult struct {
+	res  *healsv1.TreatmentResult
+	beat uint64 // the heartbeat whose answer confirms it
+}
+
+// sent records a result just sent.
+func (u *unconfirmed) sent(r *healsv1.TreatmentResult) {
+	u.prune()
+	if len(u.results) >= maxUnconfirmed {
+		u.results = u.results[1:]
+	}
+	u.results = append(u.results, sentResult{r, u.beats + 1})
+}
+
+// prune forgets the results the healer has confirmed.
+func (u *unconfirmed) prune() {
+	heard := u.heard.Load()
+	i := 0
+	for i < len(u.results) && u.results[i].beat <= heard {
+		i++
+	}
+	u.results = u.results[i:]
+}
+
+// logUnconfirmed logs, at the end of a session, the results the healer may
+// not have read.
+func (l *Link) logUnconfirmed(u *unconfirmed) {
+	u.prune()
+	for _, r := range u.results {
+		l.cfg.Log.Warn("heals: treatment result may not have reached the healer: its session ended before the healer answered a later heartbeat",
+			resultAttrs(l.cfg.Patient, r.res)...)
+	}
 }
 
 var errRefused = errors.New("refused by healer")
@@ -388,6 +445,12 @@ func (l *Link) session(ctx context.Context) error {
 	}
 	hb := time.Duration(max(w.GetHeartbeatSeconds(), 1)) * time.Second
 
+	conf := &unconfirmed{}
+	l.unconfirmed = conf
+	defer func() {
+		l.unconfirmed = nil
+		l.logUnconfirmed(conf)
+	}()
 	recvErr := make(chan error, 1)
 	var heard atomic.Int64 // when the last message from the healer came
 	heard.Store(time.Now().UnixNano())
@@ -408,6 +471,9 @@ func (l *Link) session(ctx context.Context) error {
 				return
 			}
 			heard.Store(time.Now().UnixNano())
+			if m.GetHeartbeat() != nil {
+				conf.heard.Add(1)
+			}
 			if a := m.GetBatchAck(); a != nil {
 				l.ack(a)
 			}
@@ -442,6 +508,7 @@ func (l *Link) session(ctx context.Context) error {
 			if err := out.Send(msg); err != nil {
 				return err
 			}
+			conf.beats++
 			if err := l.resendRetries(out); err != nil {
 				return err
 			}
@@ -487,6 +554,9 @@ func (l *Link) sendResults(stream linkStream, box *outbox) error {
 		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: it.res}}
 		err := stream.Send(msg)
 		it.done()
+		if err == nil && ran(it.res) && l.unconfirmed != nil {
+			l.unconfirmed.sent(it.res)
+		}
 		if err != nil {
 			if ran(it.res) {
 				l.cfg.Log.Warn("heals: treatment result may not have reached the healer", resultAttrs(l.cfg.Patient, it.res)...)
