@@ -1560,14 +1560,19 @@ func (x *TreatmentRequest) GetEnvelope() *SignedEnvelope {
 }
 
 type TreatmentResult struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TreatmentId   string                 `protobuf:"bytes,1,opt,name=treatment_id,json=treatmentId,proto3" json:"treatment_id,omitempty"`
-	StepIndex     uint32                 `protobuf:"varint,2,opt,name=step_index,json=stepIndex,proto3" json:"step_index,omitempty"`
-	Outcome       Outcome                `protobuf:"varint,3,opt,name=outcome,proto3,enum=heals.v1.Outcome" json:"outcome,omitempty"`
-	RejectReason  RejectReason           `protobuf:"varint,4,opt,name=reject_reason,json=rejectReason,proto3,enum=heals.v1.RejectReason" json:"reject_reason,omitempty"`
-	Detail        string                 `protobuf:"bytes,5,opt,name=detail,proto3" json:"detail,omitempty"`
-	UndoRef       string                 `protobuf:"bytes,6,opt,name=undo_ref,json=undoRef,proto3" json:"undo_ref,omitempty"` // opaque; the probe keeps the real undo data
-	DurationMs    uint32                 `protobuf:"varint,7,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	TreatmentId  string                 `protobuf:"bytes,1,opt,name=treatment_id,json=treatmentId,proto3" json:"treatment_id,omitempty"`
+	StepIndex    uint32                 `protobuf:"varint,2,opt,name=step_index,json=stepIndex,proto3" json:"step_index,omitempty"`
+	Outcome      Outcome                `protobuf:"varint,3,opt,name=outcome,proto3,enum=heals.v1.Outcome" json:"outcome,omitempty"`
+	RejectReason RejectReason           `protobuf:"varint,4,opt,name=reject_reason,json=rejectReason,proto3,enum=heals.v1.RejectReason" json:"reject_reason,omitempty"`
+	Detail       string                 `protobuf:"bytes,5,opt,name=detail,proto3" json:"detail,omitempty"`
+	UndoRef      string                 `protobuf:"bytes,6,opt,name=undo_ref,json=undoRef,proto3" json:"undo_ref,omitempty"` // opaque; the probe keeps the real undo data
+	DurationMs   uint32                 `protobuf:"varint,7,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
+	// What a read-only evidence remedy (heal-k8s capture_evidence) captured
+	// before a security treatment acts: pod specs, image digests, recent log
+	// lines, network policies. Bounded by the probe, and again by the healer,
+	// which keeps it as data, never as instructions. Empty for other remedies.
+	Evidence      *structpb.Struct `protobuf:"bytes,8,opt,name=evidence,proto3" json:"evidence,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1649,6 +1654,13 @@ func (x *TreatmentResult) GetDurationMs() uint32 {
 		return x.DurationMs
 	}
 	return 0
+}
+
+func (x *TreatmentResult) GetEvidence() *structpb.Struct {
+	if x != nil {
+		return x.Evidence
+	}
+	return nil
 }
 
 type Query struct {
@@ -1872,7 +1884,7 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\tsignature\x18\x03 \x01(\fR\tsignature\x12\x1c\n" +
 	"\talgorithm\x18\x04 \x01(\tR\talgorithm\"H\n" +
 	"\x10TreatmentRequest\x124\n" +
-	"\benvelope\x18\x01 \x01(\v2\x18.heals.v1.SignedEnvelopeR\benvelope\"\x91\x02\n" +
+	"\benvelope\x18\x01 \x01(\v2\x18.heals.v1.SignedEnvelopeR\benvelope\"\xc6\x02\n" +
 	"\x0fTreatmentResult\x12!\n" +
 	"\ftreatment_id\x18\x01 \x01(\tR\vtreatmentId\x12\x1d\n" +
 	"\n" +
@@ -1882,7 +1894,8 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\x06detail\x18\x05 \x01(\tR\x06detail\x12\x19\n" +
 	"\bundo_ref\x18\x06 \x01(\tR\aundoRef\x12\x1f\n" +
 	"\vduration_ms\x18\a \x01(\rR\n" +
-	"durationMs\"c\n" +
+	"durationMs\x123\n" +
+	"\bevidence\x18\b \x01(\v2\x17.google.protobuf.StructR\bevidence\"c\n" +
 	"\x05Query\x12\x19\n" +
 	"\bquery_id\x18\x01 \x01(\tR\aqueryId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
@@ -2011,15 +2024,16 @@ var file_heals_v1_probe_proto_depIdxs = []int32{
 	18, // 25: heals.v1.TreatmentRequest.envelope:type_name -> heals.v1.SignedEnvelope
 	5,  // 26: heals.v1.TreatmentResult.outcome:type_name -> heals.v1.Outcome
 	6,  // 27: heals.v1.TreatmentResult.reject_reason:type_name -> heals.v1.RejectReason
-	24, // 28: heals.v1.Query.args:type_name -> google.protobuf.Struct
-	24, // 29: heals.v1.QueryResult.result:type_name -> google.protobuf.Struct
-	7,  // 30: heals.v1.ProbeLink.Connect:input_type -> heals.v1.ProbeMessage
-	8,  // 31: heals.v1.ProbeLink.Connect:output_type -> heals.v1.HealerMessage
-	31, // [31:32] is the sub-list for method output_type
-	30, // [30:31] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	24, // 28: heals.v1.TreatmentResult.evidence:type_name -> google.protobuf.Struct
+	24, // 29: heals.v1.Query.args:type_name -> google.protobuf.Struct
+	24, // 30: heals.v1.QueryResult.result:type_name -> google.protobuf.Struct
+	7,  // 31: heals.v1.ProbeLink.Connect:input_type -> heals.v1.ProbeMessage
+	8,  // 32: heals.v1.ProbeLink.Connect:output_type -> heals.v1.HealerMessage
+	32, // [32:33] is the sub-list for method output_type
+	31, // [31:32] is the sub-list for method input_type
+	31, // [31:31] is the sub-list for extension type_name
+	31, // [31:31] is the sub-list for extension extendee
+	0,  // [0:31] is the sub-list for field type_name
 }
 
 func init() { file_heals_v1_probe_proto_init() }
