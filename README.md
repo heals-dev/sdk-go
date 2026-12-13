@@ -180,6 +180,19 @@ probe.Signal(heals.Signal{Kind: "vital", Source: "worker", Subject: "queue", Sev
 
 Without `HealerKeys` the probe reports signals but runs nothing.
 
+**`heals doctor --smoke`.** To let the healer's operator check the whole
+path with a real heal that changes nothing, offer the no-op remedy:
+
+```go
+probe.Remedy(heals.SmokeNoop())
+```
+
+`smoke_noop` has the descriptor every heals probe gives it (level 0,
+reversible, domain Ops, blast radius Process), takes no params, and does
+nothing, nor does its undo. The healer proposes it only through its
+built-in `heals/smoke` runbook, which only its own smoke signal triggers
+(`heals doctor --rpc ... --smoke --patient checkout`).
+
 A full example is `examples/checkout`: it reports payment failures and
 registers `open_circuit`; `tools/dev/sdk-demo.sh` in heals-dev/app shows the
 healer fixing it end to end.
@@ -190,7 +203,7 @@ Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not relea
 
 | Path | What |
 |---|---|
-| `heals.go`, `remedy.go`, `signal.go`, `treat.go` | The public API: package `heals` |
+| `heals.go`, `remedy.go`, `signal.go`, `treat.go`, `smoke.go` | The public API: package `heals` |
 | `internal/` | The heals protocol for Go: generated code (`healsv1`), the admission checks, the fingerprint and the probe link |
 | `proto/` | A copy of the protocol definition; `gen.sh` regenerates `internal/healsv1` |
 | `internal/admission/testdata/vectors.json` | The shared conformance vectors every heals probe and SDK must pass |
