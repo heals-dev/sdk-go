@@ -197,7 +197,7 @@ A full example is `examples/checkout`: it reports payment failures and
 registers `open_circuit`; `tools/dev/sdk-demo.sh` in heals-dev/app shows the
 healer fixing it end to end.
 
-Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not released yet.
+Status: first version, protocol 1.4 (the healer serves 1.3 and later). Not released yet.
 
 ## In this repository
 
