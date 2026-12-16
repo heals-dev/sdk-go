@@ -228,7 +228,7 @@ func TestHelloRemediesAndSignalsWithAcks(t *testing.T) {
 	p := probe(t, addr, nil, &counter{})
 
 	hello := recv(t, h.hello)
-	if hello.GetProbeKind() != "sdk-go" || hello.GetProtocolVersion() != "1.3" {
+	if hello.GetProbeKind() != "sdk-go" || hello.GetProtocolVersion() != "1.4" {
 		t.Fatalf("hello: %v", hello)
 	}
 	if rs := hello.GetRemedies(); len(rs) != 1 || rs[0].GetName() != "bump" || rs[0].GetLevel() != 2 ||

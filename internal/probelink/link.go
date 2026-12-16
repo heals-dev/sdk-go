@@ -26,13 +26,29 @@
 // flush or a resend), with a heartbeat between them when one is due, so a
 // flood of signals can't hold back results, heartbeats or retries.
 //
-// Treatment results: a result goes out on the session its step arrived on,
-// the only session the healer takes it from. A step that finishes after its
-// session ended, or whose result was still queued then, is handed to
+// Treatment results: every result carries the session its step arrived on
+// (TreatmentResult.session_id), set here for refusals and the executor's
+// results alike. With a healer before 1.4 a result goes out on that session
+// only, the only one the healer takes it from. A step that finishes after
+// its session ended, or whose result was still queued then, is handed to
 // Config.Undelivered (the executor logs it and rolls an applied step back
 // locally): the healer marks such a step unknown and freezes the patient.
 // A result sent on a session that ends before the healer answered a later
 // heartbeat is logged as possibly undelivered (see unconfirmed).
+//
+// When the healer acknowledges results (protocol 1.4, announced in Welcome)
+// each result is kept, from when it is made, until a ResultAck for its
+// treatment and step: one sent on a session that then drops, one still
+// queued, and one that finishes while the link is down (and the healer of
+// the last session spoke 1.4) are kept, not handed to Undelivered. After a
+// reconnect, right after Welcome and before any batch, the kept results go
+// out again, oldest first and unchanged (session_id still the old session);
+// the healer takes them only from the same sender, for the same patient.
+// Kept results are bounded (MaxUnackedResults, none older than
+// MaxUnackedResultAge) and live in memory. Past the count a kept refusal is
+// given up first, then the oldest result; past the age the oldest. One given
+// up that was never sent is handed to Undelivered; one that was sent is
+// logged as possibly undelivered, as above.
 //
 // With Config.TLS the link uses mutual TLS with the probe-link profile (TLS
 // 1.3, hybrid post-quantum key exchange), checked when each connection is
@@ -72,7 +88,7 @@ import (
 )
 
 // ProtocolVersion is the probe protocol version this link speaks.
-const ProtocolVersion = "1.3"
+const ProtocolVersion = "1.4"
 
 // Bounds of one connection: connecting (TCP and TLS) and waiting for the
 // Welcome each have a deadline; one send to the healer must complete within
@@ -96,6 +112,14 @@ const (
 	MaxBatchSends      = 5
 	MaxRecvBytes       = 64 << 10
 	MaxHeaderListBytes = 64 << 10
+)
+
+// Bounds of the treatment results kept until the healer acknowledges them
+// (protocol 1.4): at most MaxUnackedResults, each at most MaxUnackedResultAge
+// from when it was kept.
+const (
+	MaxUnackedResults   = 16
+	MaxUnackedResultAge = 10 * time.Minute
 )
 
 // IdleHeartbeats is how many heartbeat intervals a session may go without
@@ -186,7 +210,9 @@ type Config struct {
 	// Undelivered gets the results of steps that ran but whose session ended
 	// before the result was sent (the link has logged them), oldest first;
 	// those a session ends with come in one call, so they can be rolled back
-	// newest first. Optional.
+	// newest first. With a healer that acknowledges results (1.4) such a
+	// result is kept and sent after the reconnect instead: only one given up
+	// unsent comes here. Optional.
 	Undelivered func(...*healsv1.TreatmentResult)
 }
 
@@ -248,6 +274,17 @@ type Link struct {
 	// unconfirmed is the current session's results sent but not yet known
 	// to have been read; only Run's goroutine uses it (heard aside).
 	unconfirmed *unconfirmed
+
+	// Treatment results kept until acknowledged (protocol 1.4, see the
+	// package doc), oldest first, under mu. keepResults is whether the last
+	// healer welcomed acknowledges them; it stays set while the link is down,
+	// so a result made then is kept for the next session. resultsReady wakes
+	// the session's main loop for a result just kept. now is the clock (a
+	// field for tests).
+	keepResults  bool
+	unacked      []*unackedResult
+	resultsReady chan struct{}
+	now          func() time.Time
 }
 
 // buffered is a signal in the buffer, encoded, with its fingerprint and
@@ -410,7 +447,7 @@ func New(cfg Config) *Link {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, perPrint: map[string]int{}, perSource: map[string]int{}, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: cfg.MaxBackoff, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10}
+	return &Link{cfg: cfg, status: "disconnected", nextBatch: 1, perPrint: map[string]int{}, perSource: map[string]int{}, pending: map[uint64]kept{}, resend: map[uint64]bool{}, sends: map[uint64]int{}, released: make(chan struct{}, 1), slots: make(chan struct{}, MaxTreatments), stableAfter: cfg.MaxBackoff, maxAge: MaxSessionAge, ageGrace: MaxSessionAge / 10, resultsReady: make(chan struct{}, 1), now: time.Now}
 }
 
 // Enqueue buffers a signal; when the buffer is full one is dropped (see
@@ -497,13 +534,14 @@ type Stats struct {
 	Dropped  uint64
 	Sent     uint64
 	Pending  int // batches awaiting an ack
+	Unacked  int // treatment results awaiting an ack (protocol 1.4)
 }
 
 // Stats returns a snapshot.
 func (l *Link) Stats() Stats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Stats{Status: l.status, Session: l.sessionID, Buffered: len(l.buf), Dropped: l.dropped, Sent: l.sent, Pending: len(l.pending)}
+	return Stats{Status: l.status, Session: l.sessionID, Buffered: len(l.buf), Dropped: l.dropped, Sent: l.sent, Pending: len(l.pending), Unacked: len(l.unacked)}
 }
 
 // Run connects and keeps reconnecting until ctx is done.
@@ -628,9 +666,23 @@ func (l *Link) session(ctx context.Context) (err error) {
 	}()
 	l.mu.Lock()
 	l.acks = acknowledges(w.GetProtocolVersion())
+	l.keepResults = atLeast(w.GetProtocolVersion(), 1, 4)
+	var dropped []unackedResult
+	if !l.keepResults {
+		for _, k := range l.unacked {
+			dropped = append(dropped, *k)
+		}
+		l.unacked = nil
+	}
 	l.mu.Unlock()
+	// Kept for a 1.4 healer, but this one doesn't take them again.
+	l.givenUpResults(dropped)
 	// From here every send is bounded: one that stalls cancels the session.
 	out := bounded{stream, cancel, l.cfg.SendTimeout}
+	// Results kept from earlier sessions first, then the pending batches.
+	if err := l.sendUnacked(out, session); err != nil {
+		return err
+	}
 	if err := l.resendPending(out); err != nil {
 		return err
 	}
@@ -652,7 +704,9 @@ func (l *Link) session(ctx context.Context) (err error) {
 	heard.Store(time.Now().UnixNano())
 	// Treatment results go out through the main loop: a gRPC stream must not
 	// be written from two goroutines. Whatever is still queued when the
-	// session ends was never sent.
+	// session ends was never sent. Kept results (1.4) go from the link's
+	// store (sendUnacked) when resultsReady wakes it, the others through
+	// results.
 	results := newOutbox()
 	defer func() {
 		// The session is over: steps still waiting for the executor are
@@ -681,6 +735,9 @@ func (l *Link) session(ctx context.Context) (err error) {
 				return
 			}
 			heard.Store(now.UnixNano())
+			if ra := m.GetResultAck(); ra != nil {
+				l.resultAck(ra)
+			}
 			if m.GetHeartbeat() != nil {
 				conf.heard.Add(1)
 			}
@@ -711,6 +768,9 @@ func (l *Link) session(ctx context.Context) (err error) {
 		if err := l.sendResults(out, results); err != nil {
 			return err
 		}
+		if err := l.sendUnacked(out, session); err != nil {
+			return err
+		}
 		select {
 		case <-beat.C:
 			return heartbeat()
@@ -725,6 +785,9 @@ func (l *Link) session(ctx context.Context) (err error) {
 	for {
 		// Results first, whatever else is due.
 		if err := l.sendResults(out, results); err != nil {
+			return err
+		}
+		if err := l.sendUnacked(out, session); err != nil {
 			return err
 		}
 		// Past its maximum age the session ends as soon as nothing of it is
@@ -742,6 +805,7 @@ func (l *Link) session(ctx context.Context) (err error) {
 		case err := <-recvErr:
 			return err
 		case <-results.ready:
+		case <-l.resultsReady:
 		case <-l.released:
 			if err := l.resendRetries(out, between); err != nil {
 				return err
@@ -917,6 +981,8 @@ func (l *Link) putBack(batch []*healsv1.Signal, dropped uint64) {
 // sent (or handed on as undelivered), so results waiting to go out are
 // bounded by MaxTreatments. A result is queued only while its session
 // lives: after it ends the result is undelivered, never waits for a reader.
+// Every result is labelled with session. With a healer that acknowledges
+// results (1.4) it is kept instead (keepResult), and its slot freed then.
 func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.SignedEnvelope, results *outbox) {
 	select {
 	case l.slots <- struct{}{}:
@@ -926,7 +992,9 @@ func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.Signe
 		if n := l.refused.Add(1); n == 1 || n%100 == 0 {
 			l.cfg.Log.Warn("treatment refused: too many in flight", "patient", l.cfg.Patient, "max", MaxTreatments, "refused", n)
 		}
-		if !results.refusal(busy(env)) {
+		r := busy(env)
+		r.SessionId = session
+		if !l.keepResult(r) && !results.refusal(r) {
 			l.refusedUnsent.Add(1)
 		}
 		return
@@ -934,7 +1002,17 @@ func (l *Link) dispatch(sctx context.Context, session string, env *healsv1.Signe
 	results.start()
 	go func() {
 		it := queued{res: l.treat(sctx, session, env), done: func() { <-l.slots }}
-		if left := results.finish(it); len(left) > 0 {
+		var left []queued
+		if it.res != nil {
+			it.res.SessionId = session
+		}
+		if it.res != nil && l.keepResult(it.res) {
+			it.done()
+			left = results.end()
+		} else {
+			left = results.finish(it)
+		}
+		if len(left) > 0 {
 			l.undelivered(left...)
 		}
 	}()
@@ -1008,6 +1086,15 @@ func (o *outbox) finish(it queued) []queued {
 	if !o.closed {
 		o.signal()
 	}
+	return o.leftover()
+}
+
+// end ends a step started with start whose result was kept elsewhere (see
+// keepResult); like finish it returns what is left over, if it was the last.
+func (o *outbox) end() []queued {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.running--
 	return o.leftover()
 }
 
@@ -1106,6 +1193,140 @@ func (l *Link) treat(ctx context.Context, session string, env *healsv1.SignedEnv
 func acknowledges(version string) bool {
 	major, _, _ := strings.Cut(ProtocolVersion, ".")
 	return version != "" && strings.HasPrefix(version, major+".")
+}
+
+// atLeast reports whether a Welcome's protocol version is major.minor or
+// later, compared as numbers (a patch number, if any, doesn't count); an
+// empty or malformed one is not (a 1.1 healer leaves it empty).
+func atLeast(version string, major, minor int) bool {
+	a, b, ok := strings.Cut(version, ".")
+	if !ok {
+		return false
+	}
+	b, _, _ = strings.Cut(b, ".")
+	ma, err1 := strconv.Atoi(a)
+	mi, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return ma > major || ma == major && mi >= minor
+}
+
+// unackedResult is a treatment result kept until the healer acknowledges
+// it: when it was kept, and the session it was last sent on ("" if never).
+type unackedResult struct {
+	res    *healsv1.TreatmentResult
+	at     time.Time
+	sentOn string
+}
+
+// keepResult keeps a result until its ResultAck, when the last healer
+// welcomed acknowledges results, and wakes the session's main loop to send
+// it; false (nothing kept) otherwise. Past MaxUnackedResults one is given
+// up: the oldest refusal, else the oldest result, so refusals (a step past
+// MaxTreatments is refused unchecked) can't push out a step that ran.
+func (l *Link) keepResult(r *healsv1.TreatmentResult) bool {
+	l.mu.Lock()
+	if !l.keepResults {
+		l.mu.Unlock()
+		return false
+	}
+	now := l.now()
+	gone := l.expireResults(now)
+	l.unacked = append(l.unacked, &unackedResult{res: r, at: now})
+	for len(l.unacked) > MaxUnackedResults {
+		i := 0
+		for j, k := range l.unacked {
+			if !ran(k.res) {
+				i = j
+				break
+			}
+		}
+		gone = append(gone, *l.unacked[i])
+		l.unacked = append(l.unacked[:i:i], l.unacked[i+1:]...)
+	}
+	l.mu.Unlock()
+	l.givenUpResults(gone)
+	select {
+	case l.resultsReady <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// expireResults takes the kept results older than MaxUnackedResultAge, for
+// givenUpResults: copies, read under mu (sendUnacked sets sentOn). Callers
+// hold mu.
+func (l *Link) expireResults(now time.Time) []unackedResult {
+	var gone []unackedResult
+	for len(l.unacked) > 0 && now.Sub(l.unacked[0].at) > MaxUnackedResultAge {
+		gone = append(gone, *l.unacked[0])
+		l.unacked[0] = nil
+		l.unacked = l.unacked[1:]
+	}
+	return gone
+}
+
+// givenUpResults logs the kept results given up, and hands those of steps
+// that ran and were never sent to Config.Undelivered, as for a session's
+// end. Callers must not hold mu: the log handler is the application's, and
+// Undelivered may roll back (it runs on its own goroutine, so a refusal
+// kept in the reading goroutine never waits for it).
+func (l *Link) givenUpResults(gone []unackedResult) {
+	var unsent []*healsv1.TreatmentResult
+	for _, k := range gone {
+		if !ran(k.res) {
+			continue
+		}
+		if k.sentOn == "" {
+			l.cfg.Log.Warn("heals: treatment result not delivered: given up before it could be sent", resultAttrs(l.cfg.Patient, k.res)...)
+			unsent = append(unsent, k.res)
+		} else {
+			l.cfg.Log.Warn("heals: treatment result may not have reached the healer: given up without an ack", resultAttrs(l.cfg.Patient, k.res)...)
+		}
+	}
+	if len(unsent) > 0 && l.cfg.Undelivered != nil {
+		go l.cfg.Undelivered(unsent...)
+	}
+}
+
+// resultAck forgets the oldest kept result for the ack's treatment and step.
+func (l *Link) resultAck(a *healsv1.ResultAck) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i, k := range l.unacked {
+		if k.res.GetTreatmentId() == a.GetTreatmentId() && k.res.GetStepIndex() == a.GetStepIndex() {
+			l.unacked = append(l.unacked[:i:i], l.unacked[i+1:]...)
+			return
+		}
+	}
+}
+
+// sendUnacked sends, oldest first, every kept result not yet sent on this
+// session: after Welcome those kept from earlier sessions, later each result
+// just kept. A result goes unchanged, still naming the session its step
+// arrived on. One whose send fails stays kept for the next session.
+func (l *Link) sendUnacked(stream linkStream, session string) error {
+	l.mu.Lock()
+	gone := l.expireResults(l.now())
+	var due []*unackedResult
+	for _, k := range l.unacked {
+		if k.sentOn != session {
+			due = append(due, k)
+		}
+	}
+	l.mu.Unlock()
+	l.givenUpResults(gone)
+	for _, k := range due {
+		msg := &healsv1.ProbeMessage{Body: &healsv1.ProbeMessage_TreatmentResult{TreatmentResult: k.res}}
+		if err := stream.Send(msg); err != nil {
+			return err
+		}
+		l.mu.Lock()
+		k.sentOn = session
+		l.mu.Unlock()
+	}
+	return nil
 }
 
 // keep gives the batch an id and holds it until acknowledged, when the

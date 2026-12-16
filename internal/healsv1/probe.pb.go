@@ -562,6 +562,7 @@ type HealerMessage struct {
 	//	*HealerMessage_Heartbeat
 	//	*HealerMessage_Refusal
 	//	*HealerMessage_BatchAck
+	//	*HealerMessage_ResultAck
 	Body          isHealerMessage_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -658,6 +659,15 @@ func (x *HealerMessage) GetBatchAck() *BatchAck {
 	return nil
 }
 
+func (x *HealerMessage) GetResultAck() *ResultAck {
+	if x != nil {
+		if x, ok := x.Body.(*HealerMessage_ResultAck); ok {
+			return x.ResultAck
+		}
+	}
+	return nil
+}
+
 type isHealerMessage_Body interface {
 	isHealerMessage_Body()
 }
@@ -686,6 +696,10 @@ type HealerMessage_BatchAck struct {
 	BatchAck *BatchAck `protobuf:"bytes,6,opt,name=batch_ack,json=batchAck,proto3,oneof"`
 }
 
+type HealerMessage_ResultAck struct {
+	ResultAck *ResultAck `protobuf:"bytes,7,opt,name=result_ack,json=resultAck,proto3,oneof"`
+}
+
 func (*HealerMessage_Welcome) isHealerMessage_Body() {}
 
 func (*HealerMessage_Treatment) isHealerMessage_Body() {}
@@ -698,13 +712,15 @@ func (*HealerMessage_Refusal) isHealerMessage_Body() {}
 
 func (*HealerMessage_BatchAck) isHealerMessage_Body() {}
 
+func (*HealerMessage_ResultAck) isHealerMessage_Body() {}
+
 // First message from the probe.
 type Hello struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Patient         string                 `protobuf:"bytes,1,opt,name=patient,proto3" json:"patient,omitempty"`
 	ProbeKind       string                 `protobuf:"bytes,2,opt,name=probe_kind,json=probeKind,proto3" json:"probe_kind,omitempty"` // "beam", "k8s", "sdk-go", "sdk-python", ...
 	ProbeVersion    string                 `protobuf:"bytes,3,opt,name=probe_version,json=probeVersion,proto3" json:"probe_version,omitempty"`
-	ProtocolVersion string                 `protobuf:"bytes,4,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"` // "1.3"; the healer serves 1.3 and later
+	ProtocolVersion string                 `protobuf:"bytes,4,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"` // "1.4"; the healer serves 1.3 and later
 	Remedies        []*RemedyDescriptor    `protobuf:"bytes,5,rep,name=remedies,proto3" json:"remedies,omitempty"`
 	Vitals          []string               `protobuf:"bytes,6,rep,name=vitals,proto3" json:"vitals,omitempty"`
 	Queries         []string               `protobuf:"bytes,7,rep,name=queries,proto3" json:"queries,omitempty"` // read-only queries this probe answers
@@ -1572,7 +1588,11 @@ type TreatmentResult struct {
 	// before a security treatment acts: pod specs, image digests, recent log
 	// lines, network policies. Bounded by the probe, and again by the healer,
 	// which keeps it as data, never as instructions. Empty for other remedies.
-	Evidence      *structpb.Struct `protobuf:"bytes,8,opt,name=evidence,proto3" json:"evidence,omitempty"`
+	Evidence *structpb.Struct `protobuf:"bytes,8,opt,name=evidence,proto3" json:"evidence,omitempty"`
+	// The session the step arrived on (its TreatmentStep.session_id). A result
+	// sent again after a reconnect keeps it, so the healer can match it to the
+	// treatment's session. Added in protocol 1.4.
+	SessionId     string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1663,6 +1683,69 @@ func (x *TreatmentResult) GetEvidence() *structpb.Struct {
 	return nil
 }
 
+func (x *TreatmentResult) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+// The healer has handled a step's result (1.4+, sent only to a probe whose
+// Hello says 1.4 or later): it reached the treatment, or no running
+// treatment wants it. A probe keeps each result until this arrives and sends
+// it again, unchanged, after a reconnect.
+type ResultAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TreatmentId   string                 `protobuf:"bytes,1,opt,name=treatment_id,json=treatmentId,proto3" json:"treatment_id,omitempty"`
+	StepIndex     uint32                 `protobuf:"varint,2,opt,name=step_index,json=stepIndex,proto3" json:"step_index,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResultAck) Reset() {
+	*x = ResultAck{}
+	mi := &file_heals_v1_probe_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResultAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResultAck) ProtoMessage() {}
+
+func (x *ResultAck) ProtoReflect() protoreflect.Message {
+	mi := &file_heals_v1_probe_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResultAck.ProtoReflect.Descriptor instead.
+func (*ResultAck) Descriptor() ([]byte, []int) {
+	return file_heals_v1_probe_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *ResultAck) GetTreatmentId() string {
+	if x != nil {
+		return x.TreatmentId
+	}
+	return ""
+}
+
+func (x *ResultAck) GetStepIndex() uint32 {
+	if x != nil {
+		return x.StepIndex
+	}
+	return 0
+}
+
 type Query struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	QueryId       string                 `protobuf:"bytes,1,opt,name=query_id,json=queryId,proto3" json:"query_id,omitempty"`
@@ -1674,7 +1757,7 @@ type Query struct {
 
 func (x *Query) Reset() {
 	*x = Query{}
-	mi := &file_heals_v1_probe_proto_msgTypes[14]
+	mi := &file_heals_v1_probe_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1686,7 +1769,7 @@ func (x *Query) String() string {
 func (*Query) ProtoMessage() {}
 
 func (x *Query) ProtoReflect() protoreflect.Message {
-	mi := &file_heals_v1_probe_proto_msgTypes[14]
+	mi := &file_heals_v1_probe_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1699,7 +1782,7 @@ func (x *Query) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Query.ProtoReflect.Descriptor instead.
 func (*Query) Descriptor() ([]byte, []int) {
-	return file_heals_v1_probe_proto_rawDescGZIP(), []int{14}
+	return file_heals_v1_probe_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *Query) GetQueryId() string {
@@ -1735,7 +1818,7 @@ type QueryResult struct {
 
 func (x *QueryResult) Reset() {
 	*x = QueryResult{}
-	mi := &file_heals_v1_probe_proto_msgTypes[15]
+	mi := &file_heals_v1_probe_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1747,7 +1830,7 @@ func (x *QueryResult) String() string {
 func (*QueryResult) ProtoMessage() {}
 
 func (x *QueryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_heals_v1_probe_proto_msgTypes[15]
+	mi := &file_heals_v1_probe_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1760,7 +1843,7 @@ func (x *QueryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryResult.ProtoReflect.Descriptor instead.
 func (*QueryResult) Descriptor() ([]byte, []int) {
-	return file_heals_v1_probe_proto_rawDescGZIP(), []int{15}
+	return file_heals_v1_probe_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *QueryResult) GetQueryId() string {
@@ -1802,14 +1885,16 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\x10treatment_result\x18\x03 \x01(\v2\x19.heals.v1.TreatmentResultH\x00R\x0ftreatmentResult\x12:\n" +
 	"\fquery_result\x18\x04 \x01(\v2\x15.heals.v1.QueryResultH\x00R\vqueryResult\x123\n" +
 	"\theartbeat\x18\x05 \x01(\v2\x13.heals.v1.HeartbeatH\x00R\theartbeatB\x06\n" +
-	"\x04body\"\xc2\x02\n" +
+	"\x04body\"\xf8\x02\n" +
 	"\rHealerMessage\x12-\n" +
 	"\awelcome\x18\x01 \x01(\v2\x11.heals.v1.WelcomeH\x00R\awelcome\x12:\n" +
 	"\ttreatment\x18\x02 \x01(\v2\x1a.heals.v1.TreatmentRequestH\x00R\ttreatment\x12'\n" +
 	"\x05query\x18\x03 \x01(\v2\x0f.heals.v1.QueryH\x00R\x05query\x123\n" +
 	"\theartbeat\x18\x04 \x01(\v2\x13.heals.v1.HeartbeatH\x00R\theartbeat\x12-\n" +
 	"\arefusal\x18\x05 \x01(\v2\x11.heals.v1.RefusalH\x00R\arefusal\x121\n" +
-	"\tbatch_ack\x18\x06 \x01(\v2\x12.heals.v1.BatchAckH\x00R\bbatchAckB\x06\n" +
+	"\tbatch_ack\x18\x06 \x01(\v2\x12.heals.v1.BatchAckH\x00R\bbatchAck\x124\n" +
+	"\n" +
+	"result_ack\x18\a \x01(\v2\x13.heals.v1.ResultAckH\x00R\tresultAckB\x06\n" +
 	"\x04body\"\x9b\x02\n" +
 	"\x05Hello\x12\x18\n" +
 	"\apatient\x18\x01 \x01(\tR\apatient\x12\x1d\n" +
@@ -1884,7 +1969,7 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\tsignature\x18\x03 \x01(\fR\tsignature\x12\x1c\n" +
 	"\talgorithm\x18\x04 \x01(\tR\talgorithm\"H\n" +
 	"\x10TreatmentRequest\x124\n" +
-	"\benvelope\x18\x01 \x01(\v2\x18.heals.v1.SignedEnvelopeR\benvelope\"\xc6\x02\n" +
+	"\benvelope\x18\x01 \x01(\v2\x18.heals.v1.SignedEnvelopeR\benvelope\"\xe5\x02\n" +
 	"\x0fTreatmentResult\x12!\n" +
 	"\ftreatment_id\x18\x01 \x01(\tR\vtreatmentId\x12\x1d\n" +
 	"\n" +
@@ -1895,7 +1980,13 @@ const file_heals_v1_probe_proto_rawDesc = "" +
 	"\bundo_ref\x18\x06 \x01(\tR\aundoRef\x12\x1f\n" +
 	"\vduration_ms\x18\a \x01(\rR\n" +
 	"durationMs\x123\n" +
-	"\bevidence\x18\b \x01(\v2\x17.google.protobuf.StructR\bevidence\"c\n" +
+	"\bevidence\x18\b \x01(\v2\x17.google.protobuf.StructR\bevidence\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\t \x01(\tR\tsessionId\"M\n" +
+	"\tResultAck\x12!\n" +
+	"\ftreatment_id\x18\x01 \x01(\tR\vtreatmentId\x12\x1d\n" +
+	"\n" +
+	"step_index\x18\x02 \x01(\rR\tstepIndex\"c\n" +
 	"\x05Query\x12\x19\n" +
 	"\bquery_id\x18\x01 \x01(\tR\aqueryId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
@@ -1967,7 +2058,7 @@ func file_heals_v1_probe_proto_rawDescGZIP() []byte {
 }
 
 var file_heals_v1_probe_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_heals_v1_probe_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_heals_v1_probe_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_heals_v1_probe_proto_goTypes = []any{
 	(Domain)(0),                   // 0: heals.v1.Domain
 	(Reversibility)(0),            // 1: heals.v1.Reversibility
@@ -1990,50 +2081,52 @@ var file_heals_v1_probe_proto_goTypes = []any{
 	(*SignedEnvelope)(nil),        // 18: heals.v1.SignedEnvelope
 	(*TreatmentRequest)(nil),      // 19: heals.v1.TreatmentRequest
 	(*TreatmentResult)(nil),       // 20: heals.v1.TreatmentResult
-	(*Query)(nil),                 // 21: heals.v1.Query
-	(*QueryResult)(nil),           // 22: heals.v1.QueryResult
-	(*timestamppb.Timestamp)(nil), // 23: google.protobuf.Timestamp
-	(*structpb.Struct)(nil),       // 24: google.protobuf.Struct
+	(*ResultAck)(nil),             // 21: heals.v1.ResultAck
+	(*Query)(nil),                 // 22: heals.v1.Query
+	(*QueryResult)(nil),           // 23: heals.v1.QueryResult
+	(*timestamppb.Timestamp)(nil), // 24: google.protobuf.Timestamp
+	(*structpb.Struct)(nil),       // 25: google.protobuf.Struct
 }
 var file_heals_v1_probe_proto_depIdxs = []int32{
 	9,  // 0: heals.v1.ProbeMessage.hello:type_name -> heals.v1.Hello
 	15, // 1: heals.v1.ProbeMessage.signals:type_name -> heals.v1.SignalBatch
 	20, // 2: heals.v1.ProbeMessage.treatment_result:type_name -> heals.v1.TreatmentResult
-	22, // 3: heals.v1.ProbeMessage.query_result:type_name -> heals.v1.QueryResult
+	23, // 3: heals.v1.ProbeMessage.query_result:type_name -> heals.v1.QueryResult
 	12, // 4: heals.v1.ProbeMessage.heartbeat:type_name -> heals.v1.Heartbeat
 	10, // 5: heals.v1.HealerMessage.welcome:type_name -> heals.v1.Welcome
 	19, // 6: heals.v1.HealerMessage.treatment:type_name -> heals.v1.TreatmentRequest
-	21, // 7: heals.v1.HealerMessage.query:type_name -> heals.v1.Query
+	22, // 7: heals.v1.HealerMessage.query:type_name -> heals.v1.Query
 	12, // 8: heals.v1.HealerMessage.heartbeat:type_name -> heals.v1.Heartbeat
 	11, // 9: heals.v1.HealerMessage.refusal:type_name -> heals.v1.Refusal
 	16, // 10: heals.v1.HealerMessage.batch_ack:type_name -> heals.v1.BatchAck
-	13, // 11: heals.v1.Hello.remedies:type_name -> heals.v1.RemedyDescriptor
-	23, // 12: heals.v1.Welcome.server_time:type_name -> google.protobuf.Timestamp
-	23, // 13: heals.v1.Heartbeat.at:type_name -> google.protobuf.Timestamp
-	0,  // 14: heals.v1.RemedyDescriptor.domain:type_name -> heals.v1.Domain
-	1,  // 15: heals.v1.RemedyDescriptor.reversibility:type_name -> heals.v1.Reversibility
-	2,  // 16: heals.v1.RemedyDescriptor.blast_radius:type_name -> heals.v1.BlastRadius
-	23, // 17: heals.v1.Signal.time:type_name -> google.protobuf.Timestamp
-	24, // 18: heals.v1.Signal.data:type_name -> google.protobuf.Struct
-	3,  // 19: heals.v1.Signal.severity:type_name -> heals.v1.Severity
-	14, // 20: heals.v1.SignalBatch.signals:type_name -> heals.v1.Signal
-	4,  // 21: heals.v1.TreatmentStep.action:type_name -> heals.v1.Action
-	24, // 22: heals.v1.TreatmentStep.params:type_name -> google.protobuf.Struct
-	23, // 23: heals.v1.TreatmentStep.issued_at:type_name -> google.protobuf.Timestamp
-	23, // 24: heals.v1.TreatmentStep.expires_at:type_name -> google.protobuf.Timestamp
-	18, // 25: heals.v1.TreatmentRequest.envelope:type_name -> heals.v1.SignedEnvelope
-	5,  // 26: heals.v1.TreatmentResult.outcome:type_name -> heals.v1.Outcome
-	6,  // 27: heals.v1.TreatmentResult.reject_reason:type_name -> heals.v1.RejectReason
-	24, // 28: heals.v1.TreatmentResult.evidence:type_name -> google.protobuf.Struct
-	24, // 29: heals.v1.Query.args:type_name -> google.protobuf.Struct
-	24, // 30: heals.v1.QueryResult.result:type_name -> google.protobuf.Struct
-	7,  // 31: heals.v1.ProbeLink.Connect:input_type -> heals.v1.ProbeMessage
-	8,  // 32: heals.v1.ProbeLink.Connect:output_type -> heals.v1.HealerMessage
-	32, // [32:33] is the sub-list for method output_type
-	31, // [31:32] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	21, // 11: heals.v1.HealerMessage.result_ack:type_name -> heals.v1.ResultAck
+	13, // 12: heals.v1.Hello.remedies:type_name -> heals.v1.RemedyDescriptor
+	24, // 13: heals.v1.Welcome.server_time:type_name -> google.protobuf.Timestamp
+	24, // 14: heals.v1.Heartbeat.at:type_name -> google.protobuf.Timestamp
+	0,  // 15: heals.v1.RemedyDescriptor.domain:type_name -> heals.v1.Domain
+	1,  // 16: heals.v1.RemedyDescriptor.reversibility:type_name -> heals.v1.Reversibility
+	2,  // 17: heals.v1.RemedyDescriptor.blast_radius:type_name -> heals.v1.BlastRadius
+	24, // 18: heals.v1.Signal.time:type_name -> google.protobuf.Timestamp
+	25, // 19: heals.v1.Signal.data:type_name -> google.protobuf.Struct
+	3,  // 20: heals.v1.Signal.severity:type_name -> heals.v1.Severity
+	14, // 21: heals.v1.SignalBatch.signals:type_name -> heals.v1.Signal
+	4,  // 22: heals.v1.TreatmentStep.action:type_name -> heals.v1.Action
+	25, // 23: heals.v1.TreatmentStep.params:type_name -> google.protobuf.Struct
+	24, // 24: heals.v1.TreatmentStep.issued_at:type_name -> google.protobuf.Timestamp
+	24, // 25: heals.v1.TreatmentStep.expires_at:type_name -> google.protobuf.Timestamp
+	18, // 26: heals.v1.TreatmentRequest.envelope:type_name -> heals.v1.SignedEnvelope
+	5,  // 27: heals.v1.TreatmentResult.outcome:type_name -> heals.v1.Outcome
+	6,  // 28: heals.v1.TreatmentResult.reject_reason:type_name -> heals.v1.RejectReason
+	25, // 29: heals.v1.TreatmentResult.evidence:type_name -> google.protobuf.Struct
+	25, // 30: heals.v1.Query.args:type_name -> google.protobuf.Struct
+	25, // 31: heals.v1.QueryResult.result:type_name -> google.protobuf.Struct
+	7,  // 32: heals.v1.ProbeLink.Connect:input_type -> heals.v1.ProbeMessage
+	8,  // 33: heals.v1.ProbeLink.Connect:output_type -> heals.v1.HealerMessage
+	33, // [33:34] is the sub-list for method output_type
+	32, // [32:33] is the sub-list for method input_type
+	32, // [32:32] is the sub-list for extension type_name
+	32, // [32:32] is the sub-list for extension extendee
+	0,  // [0:32] is the sub-list for field type_name
 }
 
 func init() { file_heals_v1_probe_proto_init() }
@@ -2055,6 +2148,7 @@ func file_heals_v1_probe_proto_init() {
 		(*HealerMessage_Heartbeat)(nil),
 		(*HealerMessage_Refusal)(nil),
 		(*HealerMessage_BatchAck)(nil),
+		(*HealerMessage_ResultAck)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -2062,7 +2156,7 @@ func file_heals_v1_probe_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_heals_v1_probe_proto_rawDesc), len(file_heals_v1_probe_proto_rawDesc)),
 			NumEnums:      7,
-			NumMessages:   16,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
